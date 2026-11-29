@@ -80,6 +80,43 @@ def run():
       all(len(p) == 20 and not set(p) & set("0OolI1") for p in pw) and len(set(pw)) == 200)
     hb.LOG.hide("secret-tres-long")
     t("masquage des secrets", hb.LOG.clean("a secret-tres-long b") == "a ••• b")
+
+    # 1.5.2 : HAOS 18 (instance neuve) : 8123 renvoie tout vers http://<ip>/ (307 suivi par urllib : on reçoit « / ») ;
+    # /auth/providers en 400 tant que l'accueil n'est pas fini ; /api/onboarding sur 80 donne la liste des étapes
+    class _UI:
+        scripted = True
+
+        def warn(self, *_):
+            pass
+    pb = hb.Bootstrap.__new__(hb.Bootstrap)
+    pb.ui = _UI()
+    vu = []
+
+    def faux_http(method, url, **k):
+        vu.append(url)
+        if ":8123/" in url:                       # redirigé vers « / » du port 80 : la page, jamais la liste
+            return 200, "<!DOCTYPE html><html>Home Assistant</html>", {}
+        if url.endswith("/auth/providers"):
+            return 400, '{"message":"Onboarding not finished"}', {}
+        if url.endswith("/api/onboarding"):
+            return 200, '[{"step":"user","done":false},{"step":"core_config","done":false}]', {}
+        return 404, "", {}
+    reel, hb.http = hb.http, faux_http
+    try:
+        t("port 80 trouvé (8123 redirigé, accueil pas fini)", pb.probe_base("10.0.0.5") == "http://10.0.0.5")
+        vu.clear()
+
+        def http_8123(method, url, **k):
+            vu.append(url)
+            if url.endswith(":8123/auth/providers"):
+                return 400, '{"message":"Onboarding not finished"}', {}
+            if url.endswith(":8123/api/onboarding"):
+                return 200, '[{"step":"user","done":false}]', {}
+            raise hb.NetError("refusé")
+        hb.http = http_8123
+        t("8123 classique toujours trouvé en premier", pb.probe_base("10.0.0.5") == "http://10.0.0.5:8123")
+    finally:
+        hb.http = reel
     print(f"\n{ok}/{ok + fail} OK")
     return fail == 0
 
