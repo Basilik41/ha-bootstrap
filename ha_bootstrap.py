@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 CONF_DIR = os.environ.get("HAB_CONF_DIR") or os.path.join(os.path.expanduser("~"), ".config", "ha-bootstrap")
 CF_API = os.environ.get("HAB_CF_API", "https://api.cloudflare.com/client/v4")
@@ -1171,6 +1171,15 @@ class Bootstrap:
                 except NetError:
                     continue
                 if s == 200 and "homeassistant" in txt:
+                    return base
+                # 1.5.2 : instance NEUVE (accueil pas fini) : /auth/providers répond 400 ; HAOS 18 sert Home Assistant sur
+                # le port 80 et renvoie TOUT 8123 vers « / » (307, chemin perdu). L'API d'accueil fait foi : sa liste
+                # d'étapes en JSON ; sur 8123 redirigé, on reçoit la page « / », jamais cette liste.
+                try:
+                    s, txt, _ = http("GET", base + "/api/onboarding", local=True, timeout=5, raw=True)
+                except NetError:
+                    continue
+                if s == 200 and txt.lstrip().startswith("[") and '"step"' in txt:
                     return base
             time.sleep(5)
         self.ui.warn(f"Home Assistant ne répond ni sur {ip}:8123 ni sur {ip}:80 pour l'instant.")
