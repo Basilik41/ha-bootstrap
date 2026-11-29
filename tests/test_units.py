@@ -81,8 +81,11 @@ def run():
     hb.LOG.hide("secret-tres-long")
     t("masquage des secrets", hb.LOG.clean("a secret-tres-long b") == "a ••• b")
 
-    # 1.5.2 : HAOS 18 (instance neuve) : 8123 renvoie tout vers http://<ip>/ (307 suivi par urllib : on reçoit « / ») ;
-    # /auth/providers en 400 tant que l'accueil n'est pas fini ; /api/onboarding sur 80 donne la liste des étapes
+    # 1.5.2 / 1.5.3 : HAOS 18 : 8123 renvoie vers le port 80 (307, même chemin) ; /auth/providers en 400 tant que
+    # l'accueil n'est pas fini ; la sonde ne suit AUCUNE redirection (une lecture suivie passait, l'écriture recevait 307)
+    import http.server
+    import threading
+
     class _UI:
         scripted = True
 
@@ -90,33 +93,50 @@ def run():
             pass
     pb = hb.Bootstrap.__new__(hb.Bootstrap)
     pb.ui = _UI()
-    vu = []
 
-    def faux_http(method, url, **k):
-        vu.append(url)
-        if ":8123/" in url:                       # redirigé vers « / » du port 80 : la page, jamais la liste
-            return 200, "<!DOCTYPE html><html>Home Assistant</html>", {}
-        if url.endswith("/auth/providers"):
-            return 400, '{"message":"Onboarding not finished"}', {}
-        if url.endswith("/api/onboarding"):
-            return 200, '[{"step":"user","done":false},{"step":"core_config","done":false}]', {}
-        return 404, "", {}
-    reel, hb.http = hb.http, faux_http
+    class Redir(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(307)
+            self.send_header("Location", "http://127.0.0.1:%d%s" % (srv80.server_address[1], self.path))
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    class HA(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/onboarding":
+                b = b'[{"step":"user","done":false}]'
+                self.send_response(200)
+            else:
+                b = b'{"message":"Onboarding not finished"}'
+                self.send_response(400)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *_):
+            pass
+    srv80 = http.server.HTTPServer(("127.0.0.1", 0), HA)
+    srv8123 = http.server.HTTPServer(("127.0.0.1", 0), Redir)
+    for sv in (srv80, srv8123):
+        threading.Thread(target=sv.serve_forever, daemon=True).start()
+    p80, p8123 = srv80.server_address[1], srv8123.server_address[1]
+    t("sonde : redirection jamais suivie", hb.sonde(f"http://127.0.0.1:{p8123}/api/onboarding")[0] == 307)
+    t("sonde : liste des étapes lue", hb.sonde(f"http://127.0.0.1:{p80}/api/onboarding")[0] == 200)
+    reel = hb.sonde
+
+    def sonde_ports(url, timeout=5):      # 8123 -> port du redirecteur, 80 -> port du vrai HA
+        return reel(url.replace("10.0.0.5:8123", f"127.0.0.1:{p8123}").replace("10.0.0.5/", f"127.0.0.1:{p80}/"), timeout)
+    hb.sonde = sonde_ports
     try:
         t("port 80 trouvé (8123 redirigé, accueil pas fini)", pb.probe_base("10.0.0.5") == "http://10.0.0.5")
-        vu.clear()
-
-        def http_8123(method, url, **k):
-            vu.append(url)
-            if url.endswith(":8123/auth/providers"):
-                return 400, '{"message":"Onboarding not finished"}', {}
-            if url.endswith(":8123/api/onboarding"):
-                return 200, '[{"step":"user","done":false}]', {}
-            raise hb.NetError("refusé")
-        hb.http = http_8123
-        t("8123 classique toujours trouvé en premier", pb.probe_base("10.0.0.5") == "http://10.0.0.5:8123")
+        hb.sonde = lambda url, timeout=5: reel(url.replace("10.0.0.5:8123", f"127.0.0.1:{p80}"), timeout)
+        t("8123 classique trouvé en premier", pb.probe_base("10.0.0.5") == "http://10.0.0.5:8123")
     finally:
-        hb.http = reel
+        hb.sonde = reel
+        srv80.shutdown()
+        srv8123.shutdown()
     print(f"\n{ok}/{ok + fail} OK")
     return fail == 0
 
