@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 CONF_DIR = os.environ.get("HAB_CONF_DIR") or os.path.join(os.path.expanduser("~"), ".config", "ha-bootstrap")
 CF_API = os.environ.get("HAB_CF_API", "https://api.cloudflare.com/client/v4")
@@ -389,6 +389,28 @@ def _ssl_context():
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                       urllib.request.HTTPSHandler(context=_ssl_context()))
 _INTERNET = urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ssl_context()))
+
+
+class _SansRedirection(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):   # noqa: D102
+        return None
+
+
+_SONDE = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SansRedirection())
+
+
+def sonde(url: str, timeout: float = 5) -> tuple[int, str]:
+    """GET local SANS suivre de redirection (1.5.3) : (statut, texte) ; une redirection rend son statut 3xx."""
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": f"ha-bootstrap/{VERSION}"})
+    try:
+        with _SONDE.open(req, timeout=timeout) as r:
+            body, status = r.read(), r.status
+    except urllib.error.HTTPError as e:
+        body, status = e.read(), e.code
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError) as e:
+        raise NetError(f"GET {url.split('?')[0]} : {getattr(e, 'reason', e)}") from e
+    LOG.write(f"GET {url.split('?')[0]} -> {status} (sonde)")
+    return status, body.decode("utf-8", "replace")
 
 
 def http(method: str, url: str, *, json_body=None, form=None, headers=None, timeout: float = 30,
@@ -1166,21 +1188,18 @@ class Bootstrap:
         cands = [f"http://{ip}:8123", f"http://{ip}"]
         for _ in range(3):
             for base in cands:
-                try:
-                    s, txt, _ = http("GET", base + "/auth/providers", local=True, timeout=5, raw=True)
-                except NetError:
-                    continue
-                if s == 200 and "homeassistant" in txt:
-                    return base
-                # 1.5.2 : instance NEUVE (accueil pas fini) : /auth/providers répond 400 ; HAOS 18 sert Home Assistant sur
-                # le port 80 et renvoie TOUT 8123 vers « / » (307, chemin perdu). L'API d'accueil fait foi : sa liste
-                # d'étapes en JSON ; sur 8123 redirigé, on reçoit la page « / », jamais cette liste.
-                try:
-                    s, txt, _ = http("GET", base + "/api/onboarding", local=True, timeout=5, raw=True)
-                except NetError:
-                    continue
-                if s == 200 and txt.lstrip().startswith("[") and '"step"' in txt:
-                    return base
+                # 1.5.3 : sonde SANS suivre de redirection. HAOS 18 renvoie 8123 vers le port 80 (307, même chemin) :
+                # en la suivant, une lecture passait mais toute écriture (POST) recevait 307. Une redirection = pas ici.
+                for chemin in ("/auth/providers", "/api/onboarding"):
+                    try:
+                        s, txt = sonde(base + chemin)
+                    except NetError:
+                        break
+                    if chemin == "/auth/providers" and s == 200 and "homeassistant" in txt:
+                        return base
+                    # instance NEUVE (accueil pas fini) : /auth/providers répond 400 ; la liste des étapes fait foi
+                    if chemin == "/api/onboarding" and s == 200 and txt.lstrip().startswith("[") and '"step"' in txt:
+                        return base
             time.sleep(5)
         self.ui.warn(f"Home Assistant ne répond ni sur {ip}:8123 ni sur {ip}:80 pour l'instant.")
         return None if not self.ui.scripted else cands[0]
