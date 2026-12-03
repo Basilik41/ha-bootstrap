@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.5.3"
+VERSION = "1.6.0"
 
 CONF_DIR = os.environ.get("HAB_CONF_DIR") or os.path.join(os.path.expanduser("~"), ".config", "ha-bootstrap")
 CF_API = os.environ.get("HAB_CF_API", "https://api.cloudflare.com/client/v4")
@@ -63,7 +63,7 @@ PROFILES = {
     "location": {
         "label": "Logement loué (compte du locataire, séparé du reste)",
         "name": "Location", "tenant": True,
-        "steps": ["general", "updates", "users", "hacs", "cloudflare"],
+        "steps": ["general", "updates", "users", "hacs", "vigie", "cloudflare"],
     },
     "centrale": {
         "label": "Centrale (regarde plusieurs autres instances)",
@@ -86,9 +86,13 @@ STEP_LABELS = {
     "acces_distant": "Accès distant (intégration privée Basilik41, jeton GitHub requis)",
     "remote_ha": "Remote Home Assistant (voir les entités d'autres instances)",
     "liaisons": "Relier à mes autres instances (un compte dédié par liaison)",
+    "vigie": "Vigie : poser l'intégration et la relier (adresse et jeton donnés par Vigie)",
     "cloudflare": "Accès depuis l'extérieur par Cloudflare (tunnel, DNS, protection)",
 }
-STEP_ORDER = ["general", "updates", "users", "hacs", "ha_mcp", "acces_distant", "remote_ha", "liaisons", "cloudflare"]
+STEP_ORDER = ["general", "updates", "users", "hacs", "ha_mcp", "acces_distant", "remote_ha", "liaisons", "vigie",
+              "cloudflare"]
+VIGIE_URL_RE = re.compile(r"^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$")
+PARTIAL_MODES = {"liaisons": ("hacs", "remote_ha", "liaisons"), "vigie": ("vigie",)}  # reprise : une partie seulement
 NOTHING_ENTITY = "sun.hab_liste_blanche_a_definir"  # filtre initial : aucune entité importée
 
 
@@ -1063,6 +1067,230 @@ else:
 '''
 
 
+# Étape « vigie » : programme lancé DANS l'app File editor = copie EXACTE de installer.py de l'intégration Vigie
+# (Basilik41/vigie, vigie/ha_integration/vigie/installer.py, Vigie 3.109.72, mêmes règles de vérification et de
+# pose que la mise à jour depuis Home Assistant), suivie de _hab_vigie(). Empreinte de la copie vérifiée par les tests.
+VIGIE_INSTALLER_SHA256 = "e444267cb4855abb633b21046eef6b39566a86f29a001a631600a8e398b275a3"
+VIGIE_INSTALLER = r'''"""Pose d'une nouvelle version de l'intégration Vigie, depuis l'archive servie par Vigie (3.109.72).
+
+Module SANS dépendance à Home Assistant (testé tel quel) : appelé par l'entité de mise à jour, dans un fil à part, après
+un clic « Installer » d'un administrateur de Home Assistant. Rien n'est jamais posé automatiquement.
+
+Garde-fous : empreinte SHA-256 annoncée par Vigie comparée à celle de l'archive reçue ; seuls des fichiers ordinaires
+``custom_components/vigie/…`` aux noms simples et aux extensions d'une liste fermée ; taille et nombre bornés ;
+``manifest.json`` du domaine « vigie » à la version annoncée ; dossier remplacé d'un bloc (l'ancien gardé en
+``.vigie-precedent``), remis si le remplacement échoue.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import zipfile
+from pathlib import Path
+
+PREFIXE = "custom_components/vigie/"
+EXTENSIONS = (".py", ".json", ".yaml")
+NOM_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+ARCHIVE_MAX = 2 * 1024 * 1024
+DECOMPRESSE_MAX = 4 * 1024 * 1024
+FICHIERS_MAX = 100
+VERSION_RE = re.compile(r"\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+class RefusInstallation(Exception):
+    """Archive refusée : rien n'a été changé."""
+
+
+def version_tuple(v: str) -> tuple[int, ...]:
+    if not isinstance(v, str) or not VERSION_RE.fullmatch(v):
+        raise RefusInstallation("Version illisible.")
+    return tuple(int(x) for x in v.split("."))
+
+
+def plus_recente(proposee: str, installee: str) -> bool:
+    try:
+        return version_tuple(proposee) > version_tuple(installee)
+    except RefusInstallation:
+        return False
+
+
+def verifier(data: bytes, sha256: str, version: str) -> dict[str, bytes]:
+    """{chemin relatif : contenu} des fichiers de l'intégration ; RefusInstallation sinon (rien n'est écrit)."""
+    version_tuple(version)
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > ARCHIVE_MAX:
+        raise RefusInstallation("Archive vide ou trop grosse.")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(sha256 or "")) or hashlib.sha256(data).hexdigest() != sha256:
+        raise RefusInstallation("Empreinte de l'archive différente de celle annoncée par Vigie.")
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as err:
+        raise RefusInstallation("Archive illisible.") from err
+    fichiers: dict[str, bytes] = {}
+    total = 0
+    with z:
+        for info in z.infolist():
+            nom = info.filename
+            if not nom.startswith(PREFIXE):
+                continue                        # modèles d'automatisation, etc. : jamais posés par cette voie
+            if info.is_dir():
+                continue
+            rel = nom[len(PREFIXE):]
+            parties = rel.split("/")
+            if len(parties) > 2 or not all(NOM_RE.fullmatch(p) for p in parties) or not rel.endswith(EXTENSIONS):
+                raise RefusInstallation(f"Fichier inattendu dans l'archive : {rel[:80]}")
+            if (info.external_attr >> 16) & 0o170000 not in (0, 0o100000):
+                raise RefusInstallation(f"Fichier non ordinaire dans l'archive : {rel[:80]}")
+            total += info.file_size
+            if total > DECOMPRESSE_MAX or len(fichiers) >= FICHIERS_MAX:
+                raise RefusInstallation("Archive trop grosse une fois décompressée.")
+            if rel in fichiers:
+                raise RefusInstallation(f"Fichier en double dans l'archive : {rel[:80]}")
+            fichiers[rel] = z.read(info)
+    try:
+        man = json.loads(fichiers["manifest.json"])
+    except (KeyError, ValueError) as err:
+        raise RefusInstallation("manifest.json absent ou illisible.") from err
+    if not isinstance(man, dict) or man.get("domain") != "vigie" or man.get("version") != version:
+        raise RefusInstallation("manifest.json d'un autre domaine ou d'une autre version que celle annoncée.")
+    if "__init__.py" not in fichiers:
+        raise RefusInstallation("__init__.py absent de l'archive.")
+    return fichiers
+
+
+def poser(dossier: Path, fichiers: dict[str, bytes]) -> None:
+    """Remplace ``dossier`` (…/custom_components/vigie) par ces fichiers, d'un bloc ; l'ancien reste en ``.vigie-precedent``."""
+    dossier = Path(dossier)
+    if dossier.name != "vigie" or dossier.parent.name != "custom_components":
+        raise RefusInstallation("Dossier de l'intégration inattendu.")
+    parent = dossier.parent
+    parent.mkdir(exist_ok=True)
+    neuf = parent / ".vigie-nouveau"
+    ancien = parent / ".vigie-precedent"
+    shutil.rmtree(neuf, ignore_errors=True)
+    neuf.mkdir()
+    try:
+        for rel, contenu in fichiers.items():
+            cible = neuf / rel
+            cible.parent.mkdir(exist_ok=True)
+            with open(cible, "wb") as f:
+                f.write(contenu)
+                f.flush()
+                os.fsync(f.fileno())
+    except OSError:
+        shutil.rmtree(neuf, ignore_errors=True)
+        raise
+    if not dossier.exists():                    # première pose (reprise d'un Home Assistant existant, 3.110.0)
+        os.rename(neuf, dossier)
+        return
+    shutil.rmtree(ancien, ignore_errors=True)
+    os.rename(dossier, ancien)
+    try:
+        os.rename(neuf, dossier)
+    except OSError:
+        os.rename(ancien, dossier)              # l'ancienne version reste en place
+        shutil.rmtree(neuf, ignore_errors=True)
+        raise
+'''
+
+VIGIE_PROGRAMME = VIGIE_INSTALLER + r'''
+
+def _hab_vigie():
+    # Ajouté par ha-bootstrap (étape « vigie ») à la copie de installer.py ci-dessus : télécharge l'archive servie
+    # par Vigie, la vérifie et la pose avec les règles de installer.py. Jamais le jeton ni l'adresse en sortie.
+    import json as _json
+    import os as _os
+    import ssl as _ssl
+    import sys as _sys
+    import urllib.error as _ue
+    import urllib.request as _ur
+    racine = "/homeassistant" if _os.path.isdir("/homeassistant") else "/config"
+    dossier = _os.path.join(racine, ".hab_prive")
+    chemin = _os.path.join(dossier, "params.json")
+
+    def sortie(**kw):
+        print(_json.dumps(kw, ensure_ascii=True))
+        _sys.exit(0)
+    try:
+        with open(chemin) as f:
+            prm = _json.load(f)
+    finally:
+        try:
+            _os.remove(chemin)
+        except OSError:
+            pass
+    url, jeton, verif = str(prm.get("url") or ""), str(prm.get("token") or ""), prm.get("verify") is not False
+    if not url.startswith("https://") or not jeton:
+        sortie(ok=False, erreur="paramètres incomplets")
+    ctx = _ssl.create_default_context() if verif else _ssl._create_unverified_context()
+
+    class _SansRedirection(_ur.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    ouvreur = _ur.build_opener(_ur.HTTPSHandler(context=ctx), _SansRedirection())
+
+    def lire(chemin_api, maxi):
+        req = _ur.Request(url + chemin_api, headers={"Authorization": "Bearer " + jeton, "User-Agent": "ha-bootstrap"})
+        try:
+            with ouvreur.open(req, timeout=60) as r:
+                data = r.read(maxi + 1)
+        except _ue.HTTPError as e:
+            if e.code in (401, 403):
+                sortie(ok=False, erreur="jeton refusé par Vigie")
+            if 300 <= e.code < 400:
+                sortie(ok=False, erreur="Vigie a répondu HTTP %d (redirection refusée)" % e.code)
+            if e.code == 404:
+                sortie(ok=False, erreur="Vigie ne sert pas l'intégration (HTTP 404 : Vigie trop ancien ?)")
+            sortie(ok=False, erreur="Vigie a répondu HTTP %d" % e.code)
+        except _ue.URLError as e:
+            if isinstance(e.reason, _ssl.SSLCertVerificationError):
+                sortie(ok=False, erreur="certificat de Vigie refusé (vérification du certificat demandée)")
+            sortie(ok=False, erreur="Vigie injoignable depuis Home Assistant (%s)" % type(e.reason).__name__)
+        except (OSError, ValueError) as e:
+            sortie(ok=False, erreur="Vigie injoignable depuis Home Assistant (%s)" % type(e).__name__)
+        if len(data) > maxi:
+            sortie(ok=False, erreur="réponse de Vigie trop grosse")
+        return data
+    try:
+        inf = _json.loads(lire("/api/ha/v1/integration", 65536).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        sortie(ok=False, erreur="réponse de Vigie illisible (version de l'intégration)")
+    if not isinstance(inf, dict):
+        sortie(ok=False, erreur="réponse de Vigie illisible (version de l'intégration)")
+    version, sha = inf.get("version"), inf.get("sha256")
+    try:
+        version_tuple(version)
+    except RefusInstallation:
+        sortie(ok=False, erreur="version annoncée par Vigie illisible")
+    dest = Path(racine) / "custom_components" / "vigie"
+    avant = None
+    try:
+        with open(dest / "manifest.json") as f:
+            avant = _json.load(f).get("version")
+    except Exception:
+        avant = None
+    if avant == version:
+        sortie(ok=True, version=version, avant=avant, deja=True)
+    data = lire("/api/ha/v1/integration.zip", ARCHIVE_MAX)
+    taille = inf.get("taille")
+    if isinstance(taille, int) and taille != len(data):
+        sortie(ok=False, erreur="archive refusée : taille différente de celle annoncée par Vigie")
+    try:
+        poser(dest, verifier(data, sha, version))
+    except RefusInstallation as e:
+        sortie(ok=False, erreur="archive refusée : " + str(e)[:200])
+    except OSError as e:
+        sortie(ok=False, erreur="écriture impossible (" + e.__class__.__name__ + ")")
+    sortie(ok=True, version=version, avant=avant, deja=False)
+
+
+_hab_vigie()
+'''
+
+
 def yaml_str(v: str) -> str:
     return json.dumps(v, ensure_ascii=False)  # une chaîne JSON est une chaîne YAML valide
 
@@ -1491,15 +1719,17 @@ class Bootstrap:
 
     # ═════════════ 3. choix ═════════════
     def choose_plan(self):
-        mode = "liaisons" if "--liaisons" in sys.argv[1:] else self.ui.menu(
+        args = sys.argv[1:]
+        mode = "liaisons" if "--liaisons" in args else "vigie" if "--vigie" in args else self.ui.menu(
             "mode", "Que faire ?", "Que veux-tu faire sur cette instance ?",
             [("all", "Préparer ou vérifier toute l'instance"),
-             ("liaisons", "Seulement la relier à mes autres instances")], "all")
-        if mode == "liaisons":
+             ("liaisons", "Seulement la relier à mes autres instances"),
+             ("vigie", "Seulement poser et relier l'intégration Vigie")], "all")
+        if mode in PARTIAL_MODES:
             cfg = self.ha.config()
             self.instance_name = cfg.get("location_name") or "Home Assistant"
             self.instance_slug = slugify(self.instance_name)
-            self.steps = ["hacs", "remote_ha", "liaisons"]
+            self.steps = list(PARTIAL_MODES[mode])
             self.remember_instance()
             return
         items = [(k, v["label"]) for k, v in PROFILES.items()]
@@ -2023,7 +2253,9 @@ class Bootstrap:
         prev = f" (ancienne {out['previous']} gardée en .acces_distant_precedent)" if out.get("previous") else ""
         return f"Accès distant {out.get('version')} posé, commit {sha}{prev}"
 
-    def file_editor_python(self, code: str, params: dict) -> dict:
+    def file_editor_python(self, code: str, params: dict, prive: bool = False) -> dict:
+        """Lance `code` dans l'app File editor avec `params`. `prive` : paramètres écrits dans un dossier 700, le
+        fichier passé en 600 avant le lancement, lu puis effacé par le programme lui-même (étape « vigie »)."""
         info = self.ensure_addon("configurator", "File editor", start=True, boot="auto")
         entry = info.get("ingress_entry") or info.get("ingress_url")
         if not entry:
@@ -2050,19 +2282,45 @@ class Bootstrap:
                 raise HAError("file_editor", f"{path} : HTTP {s}")
             raise HAError("file_editor", "File editor ne répond pas")
         # dossier de configuration vu par l'app : /homeassistant (récent) ou /config (ancien)
-        for root in ("/homeassistant", "/config"):
-            p = post("/api/save", {"filename": f"{root}/.hab_params.json", "text": json.dumps(params)})
-            if not p.get("error"):
-                break
-        else:
-            raise HAError("file_editor", p.get("message", "écriture refusée"))
-        p = post("/api/save", {"filename": f"{root}/.hab_helper.py", "text": code})
-        if p.get("error"):
-            raise HAError("file_editor", p.get("message", "écriture refusée"))
+        root = None
         try:
+            if prive:
+                for cand in ("/homeassistant", "/config"):
+                    r = post("/api/exec_command", {"command": f"mkdir -m 700 {cand}/.hab_prive"})
+                    if not r.get("error") and not r.get("returncode"):
+                        root = cand
+                        break
+                    post("/api/exec_command", {"command": f"rm -rf {cand}/.hab_prive"})
+                    r = post("/api/exec_command", {"command": f"mkdir -m 700 {cand}/.hab_prive"})
+                    if not r.get("error") and not r.get("returncode"):
+                        root = cand
+                        break
+                if root is None:
+                    raise HAError("file_editor", "dossier privé des paramètres impossible à créer")
+                fparams = f"{root}/.hab_prive/params.json"
+                p = post("/api/save", {"filename": fparams, "text": json.dumps(params)})
+                if p.get("error"):
+                    raise HAError("file_editor", p.get("message", "écriture refusée"))
+                r = post("/api/exec_command", {"command": f"chmod 600 {fparams}"})
+                if r.get("error") or r.get("returncode"):
+                    raise HAError("file_editor", "paramètres impossibles à protéger (chmod 600)")
+            else:
+                for cand in ("/homeassistant", "/config"):
+                    p = post("/api/save", {"filename": f"{cand}/.hab_params.json", "text": json.dumps(params)})
+                    if not p.get("error"):
+                        root = cand
+                        break
+                else:
+                    raise HAError("file_editor", p.get("message", "écriture refusée"))
+            p = post("/api/save", {"filename": f"{root}/.hab_helper.py", "text": code})
+            if p.get("error"):
+                raise HAError("file_editor", p.get("message", "écriture refusée"))
             res = post("/api/exec_command", {"command": f"python3 {root}/.hab_helper.py", "timeout": "150"}, timeout=180)
         finally:
-            post("/api/exec_command", {"command": f"rm -f {root}/.hab_helper.py {root}/.hab_params.json"})
+            if root:
+                post("/api/exec_command", {"command": f"rm -f {root}/.hab_helper.py {root}/.hab_params.json"})
+                if prive:
+                    post("/api/exec_command", {"command": f"rm -rf {root}/.hab_prive"})
         if res.get("error"):
             raise HAError("file_editor", res.get("message", "commande refusée"))
         lines = [l for l in (res.get("stdout") or "").strip().splitlines() if l.startswith("{")]
@@ -2124,6 +2382,101 @@ class Bootstrap:
             self.ha.call("http/config/promote")
         self.ui.ok("Proxy Cloudflared autorisé et confirmé")
         return True
+
+    # -- Vigie --
+    def vigie_params(self) -> dict:
+        """Adresse, jeton et vérification du certificat, demandés une fois (HAB_ANSWERS quand Vigie lance le script).
+        Le jeton n'est jamais gardé sur ce serveur, jamais en argument ni au journal."""
+        if getattr(self, "vigie", None):
+            return self.vigie
+
+        def check(v):
+            v = v.rstrip("/")
+            if not VIGIE_URL_RE.match(v):
+                return "Forme attendue : https://vigie.exemple.fr (https, sans chemin)."
+            try:
+                port = urllib.parse.urlparse(v).port
+            except ValueError:
+                return "Port invalide."
+            return None if port is None or 0 < port < 65536 else "Port invalide."
+        url = self.ui.ask("vigie_url", "Vigie", "Adresse de Vigie (https, sans chemin), donnée par Vigie :",
+                          validate=check).rstrip("/")
+        token = self.ui.ask("vigie_token", "Vigie", "Jeton de ce Home Assistant, donné par Vigie :", secret=True)
+        verify = self.ui.yesno("vigie_verify_ssl", "Vigie", "Vérifier le certificat de Vigie ?\n\n"
+                               "Réponds « Non » seulement si Vigie a un certificat auto-signé.", default=True)
+        host = urllib.parse.urlparse(url).hostname or ""
+        for v in (url, host, token):
+            LOG.hide(v)
+        self.vigie = {"url": url, "token": token, "verify": bool(verify), "host": host}
+        return self.vigie
+
+    def vigie_propre(self, text: str) -> str:
+        """Message d'erreur sans jeton ni adresse (ligne JSON de fin d'étape)."""
+        p = getattr(self, "vigie", None) or {}
+        text = str(text)
+        for v in sorted((x for x in (p.get("token"), p.get("url"), p.get("host")) if x), key=len, reverse=True):
+            text = text.replace(v, "•••")
+        text = LOG.clean(text)
+        text = re.sub(r"https?://\S+", "•••", text)
+        text = re.sub(r"\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b", "•••", text)
+        return " ".join(text.split())[:300] or "échec"
+
+    @staticmethod
+    def vigie_ligne(**kw):
+        """Ligne JSON fermée lue par Vigie : {"etape": "vigie", "ok": …, "version"/"deja" ou "erreur"}."""
+        print(json.dumps({"etape": "vigie", **kw}, ensure_ascii=True, separators=(",", ":")), flush=True)
+
+    def step_vigie(self):
+        try:
+            version, deja, entree = self._vigie()
+        except Exception as e:  # noqa: BLE001 — la ligne d'échec part toujours, puis l'erreur suit son cours
+            msg = e.message if isinstance(e, HAError) and e.code == "vigie" else (str(e) or e.__class__.__name__)
+            self.vigie_ligne(ok=False, erreur=self.vigie_propre(msg))
+            self.vigie = None          # « Réessayer » redemande adresse, jeton et certificat (un jeton refusé se corrige)
+            raise
+        self.vigie_ligne(ok=True, version=version, deja=deja)
+        return (f"intégration Vigie {version} " + ("déjà posée" if deja else "posée")) + f", {entree}"
+
+    def _vigie(self) -> tuple[str, bool, str]:
+        p = self.vigie_params()
+        self.ui.say("Pose de l'intégration Vigie par le File editor (téléchargée depuis Vigie, vérifiée)…")
+        out = self.file_editor_python(VIGIE_PROGRAMME, {"url": p["url"], "token": p["token"], "verify": p["verify"]},
+                                      prive=True)
+        if not out.get("ok"):
+            raise HAError("vigie", str(out.get("erreur") or "échec de la pose"))
+        version, deja = str(out.get("version") or ""), out.get("deja") is True
+        if deja:
+            self.ui.ok(f"Intégration Vigie {version} déjà posée")
+        else:
+            prev = f" (ancienne {out['avant']} gardée en .vigie-precedent)" if out.get("avant") else ""
+            self.ui.ok(f"Intégration Vigie {version} posée{prev}")
+        if not deja or not self.ha.has_integration("vigie"):
+            self.ha.restart("intégration Vigie")
+            if not self.ha.has_integration("vigie"):
+                raise HAError("vigie", "intégration posée mais non chargée après le redémarrage")
+        present = [e for e in self.ha.entries("vigie") if e.get("source") != "ignore"]
+        if present:
+            self.ui.ok("Intégration Vigie déjà ajoutée : rien changé")
+            return version, deja, "déjà ajoutée"
+        flow = self.ha.flow_start("vigie")
+        if flow.get("type") == "abort":
+            if flow.get("reason") == "already_configured":
+                return version, deja, "déjà ajoutée"
+            raise HAError("vigie", f"ajout refusé ({flow.get('reason')})")
+        if flow.get("type") != "form" or flow.get("step_id") != "user":
+            self.ha.flow_abort(flow.get("flow_id", ""))
+            raise HAError("vigie", "formulaire d'ajout inattendu")
+        res = self.ha.flow_step(flow["flow_id"], {"url": p["url"], "token": p["token"], "verify_ssl": p["verify"]})
+        if res and res.get("type") == "create_entry":
+            self.ui.ok("Intégration Vigie ajoutée")
+            return version, deja, "ajoutée"
+        if res and res.get("type") == "abort" and res.get("reason") == "already_configured":
+            return version, deja, "déjà ajoutée"
+        err = ((res or {}).get("errors") or {}).get("base")
+        self.ha.flow_abort((res or flow).get("flow_id", flow.get("flow_id", "")))
+        raise HAError("vigie", {"invalid_auth": "ajout refusé : jeton refusé par Vigie",
+                                "cannot_connect": "ajout refusé : Vigie injoignable depuis Home Assistant"}.get(
+            err, f"ajout refusé ({err or (res or {}).get('reason') or (res or {}).get('type')})"))
 
     # -- HA-MCP --
     def step_ha_mcp(self):
@@ -3122,7 +3475,7 @@ class Bootstrap:
         self.snapshot("avant", "avant ha-bootstrap", "snapshot_before")
         self.connect()
         self.choose_plan()
-        if self.steps != ["hacs", "remote_ha", "liaisons"]:
+        if tuple(self.steps) not in PARTIAL_MODES.values():
             self.backup_schedule()
         s = self.steps
         if "general" in s:
@@ -3142,6 +3495,8 @@ class Bootstrap:
             self.run_step("acces_distant", "Accès distant", self.step_acces_distant)
         if "liaisons" in s:
             self.run_step("liaisons", "Liaisons avec mes autres instances", self.step_liaisons)
+        if "vigie" in s:
+            self.run_step("vigie", "Vigie", self.step_vigie)
         if "cloudflare" in s:
             self.run_step("cloudflare", "Cloudflare", self.step_cloudflare)
         self.finish()

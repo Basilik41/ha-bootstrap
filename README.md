@@ -63,6 +63,27 @@ On peut relancer **seulement cette partie** : choisis « Seulement la relier à 
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Basilik41/ha-bootstrap/main/install.sh)" _ --liaisons
 ```
 
+### Vigie (logements loués)
+
+Étape cochée par défaut pour le profil « Logement loué ». Elle pose l'intégration **Vigie** et la relie à Vigie, avec trois
+réponses données par Vigie : son adresse (`https://…`, sans chemin), le jeton de ce Home Assistant (jamais gardé sur le
+serveur, jamais en argument ni au journal) et « vérifier le certificat » (oui / non).
+
+1. Le File editor télécharge l'intégration **depuis Vigie** (`/api/ha/v1/integration`, puis l'archive), la vérifie et la pose
+   avec les règles de `installer.py` de l'intégration, copié tel quel : empreinte SHA-256 annoncée par Vigie, seulement des
+   fichiers ordinaires sous `custom_components/vigie/` (`.py`, `.json`, `.yaml`), 2 Mio et 100 fichiers au plus,
+   `manifest.json` du domaine `vigie` à la version annoncée. L'ancien dossier est gardé en `.vigie-precedent`. Même
+   version déjà posée : rien n'est téléchargé. Une redirection n'est jamais suivie (le jeton ne part jamais ailleurs).
+   Les paramètres passent par un fichier 600 dans un dossier 700, effacé dès la lecture.
+2. Home Assistant redémarre s'il le faut.
+3. L'intégration est ajoutée par son flux de configuration. Une entrée Vigie déjà présente n'est pas touchée.
+
+Une ligne JSON fermée termine l'étape, sans jeton ni adresse : `{"etape":"vigie","ok":true,"version":"1.7.0","deja":false}`,
+ou `{"etape":"vigie","ok":false,"erreur":"…"}`.
+
+Seulement cette partie, sur une instance existante : « Seulement poser et relier l'intégration Vigie » au démarrage, ou
+`--vigie` à la commande.
+
 ### Protection de l'accès extérieur
 
 - **Certificat obligatoire (recommandé)** : seuls les appareils munis d'un certificat passent.
@@ -116,7 +137,12 @@ Le journal et les rapports ne contiennent aucun secret : ils sont masqués.
 ```bash
 python3 tests/test_units.py                       # clonage et génération des règles, validations
 python3 tests/run_e2e.py <venv>/bin/hass <clone de hass-acces-distant>
+python3 tests/test_vigie.py <clone de vigie>/vigie/ha_integration/vigie      # étape vigie, sans Home Assistant
+python3 tests/run_e2e_vigie.py <venv>/bin/hass <clone de vigie>/vigie/ha_integration/vigie
 ```
+
+`HAB_VIGIE_INSTALLER=<clone de vigie>/vigie/ha_integration/vigie/installer.py` fait aussi comparer la copie embarquée à
+l'original, octet pour octet.
 
 Le banc de bout en bout fait tourner un **vrai Home Assistant 2026.11** et la **vraie intégration Accès distant**. Le reste est simulé et fidèle aux API vérifiées dans leur code source :
 
