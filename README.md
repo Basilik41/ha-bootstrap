@@ -20,11 +20,26 @@ Les choix (étapes cochées, personnes créées, domaine) sont retenus **sur ce 
 |---|---|
 | Maison principale | La famille et les appareils de la maison. |
 | Autre bâtiment | Une résidence secondaire, un atelier… |
-| Logement loué | Le compte du locataire, avec un identifiant unique obligatoire. Les comptes de la famille ne sont pas repris. |
+| Logement loué | Le compte du locataire, avec un identifiant propre au logement (ex. `dupont-bien1`). Les comptes de la famille ne sont pas repris. Jamais de compte claude ni ha-mcp. |
+| Client | Un particulier ou une TPE : seulement les comptes du client. Comptes claude et ha-mcp seulement si on le demande. |
 | Centrale | Une instance qui regarde plusieurs autres instances (Remote Home Assistant). |
 | Personnalisé | Tu coches toi-même. |
 
-Le profil ne fait que pré-cocher des étapes. Tout reste modifiable dans la liste.
+Le profil ne fait que pré-cocher des étapes. Tout reste modifiable dans la liste, sauf deux règles fixes :
+HA-MCP (comptes claude et ha-mcp) n'est jamais posé dans un logement loué, et chez un client seulement sur demande.
+Maison principale et Autre bâtiment ont HA-MCP coché par défaut. Les quatre profils de site (principal, secondaire,
+client, location) créent le compte `liaison-central`.
+
+### Lancement sans saisie (Vigie)
+
+Avec `HAB_ANSWERS` (chemin d'un tube qui contient un objet JSON `{clé: réponse}`), le script ne pose aucune question à
+l'écran. Toutes les clés, par profil, sont dans [docs/cles-reponses.md](docs/cles-reponses.md). Dans ce mode :
+
+- aucun mot de passe n'est affiché ; ceux des comptes `liaison-central`, `claude` et `ha-mcp` sont lus dans les
+  réponses ;
+- la boutique est facultative : sans validation GitHub, l'installation continue et le note « à faire » ;
+- la fin de la sortie est un récapitulatif en lignes JSON au schéma fermé (`fait` / `echoue` / `a_faire`), sans
+  secret, écrit aussi après un arrêt.
 
 ## Ce qu'il fait
 
@@ -36,8 +51,9 @@ Le profil ne fait que pré-cocher des étapes. Tout reste modifiable dans la lis
 | Compte et écran d'accueil | Il crée le compte du propriétaire sur une instance neuve, ou se connecte (double authentification gérée). Il termine aussi l'écran d'accueil. |
 | Réglages généraux | Nom, France, euro, Europe/Paris, unités métriques, coordonnées GPS, adresse interne. |
 | Mises à jour | Supervisor, puis Core, puis OS. Le script attend chaque redémarrage et vérifie la version. |
-| Comptes | Saisis à l'écran : nom, identifiant, administrateur ou non, accès depuis l'extérieur ou non. Il propose de reprendre les personnes créées pour une instance précédente, et crée aussi les personnes. |
-| Boutique | Marketplace intégrée (HA 2026.11 et plus) : il accepte l'avertissement avec ton accord et relie GitHub seulement si nécessaire. Sur un HA plus ancien : HACS avec l'app Get HACS, et le code GitHub est guidé. |
+| Comptes | Saisis à l'écran : nom, identifiant, administrateur ou non, accès depuis l'extérieur ou non. Il propose de reprendre les personnes de la famille créées pour une instance précédente (jamais chez un locataire ou un client), et crée aussi les personnes. |
+| Compte liaison-central | Compte `liaison-central`, non administrateur, réseau local seulement, sans personne : la centrale s'en sert pour lire l'instance. S'il existe déjà, ses droits sont remis ainsi. |
+| Boutique *(facultative)* | Marketplace intégrée (HA 2026.11 et plus) : il accepte l'avertissement avec ton accord et relie GitHub seulement si nécessaire. Sur un HA plus ancien : HACS avec l'app Get HACS, et le code GitHub est guidé. Si GitHub n'est pas validé, le reste de l'installation continue. |
 | HA-MCP *(option)* | Laisse Claude (claude.ai) lire et régler l'instance : compte claude.ai (identifiant au choix), compte de service `ha-mcp` (administrateur, accès local seulement), serveur en « connexion Home Assistant », outils fichiers et YAML. L'URL du connecteur est affichée. |
 | Remote Home Assistant *(option)* | Installé pour qu'une instance voie les entités d'autres instances. |
 | Liaisons *(option)* | Relie l'instance à tes autres instances. Voir plus bas. |
@@ -65,7 +81,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/Basilik41/ha-bootstrap/m
 
 ### Vigie (logements loués)
 
-Étape cochée par défaut pour le profil « Logement loué ». Elle pose l'intégration **Vigie** et la relie à Vigie, avec trois
+Étape disponible dans tous les profils, cochée par défaut pour « Logement loué » et « Client », et dans tous les
+profils quand les réponses de Vigie contiennent `vigie_url`. Elle pose l'intégration **Vigie** et la relie à Vigie, avec trois
 réponses données par Vigie : son adresse (`https://…`, sans chemin), le jeton de ce Home Assistant (jamais gardé sur le
 serveur, jamais en argument ni au journal) et « vérifier le certificat » (oui / non).
 
@@ -135,6 +152,7 @@ Le journal et les rapports ne contiennent aucun secret : ils sont masqués.
 ## Tests
 
 ```bash
+python3 tests/run_profils.py                      # chaque profil sans saisie (faux HA 2026.11, faux Cloudflare, faux Vigie)
 python3 tests/test_units.py                       # clonage et génération des règles, validations
 python3 tests/run_e2e.py <venv>/bin/hass <clone de hass-acces-distant>
 python3 tests/test_vigie.py <clone de vigie>/vigie/ha_integration/vigie      # étape vigie, sans Home Assistant

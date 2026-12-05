@@ -137,6 +137,37 @@ def run():
         hb.sonde = reel
         srv80.shutdown()
         srv8123.shutdown()
+    # ── 1.7.0 : identifiant du locataire, profils, récapitulatif ──
+    chk = hb.Bootstrap.check_tenant_username
+    refus = ["locataire", "invite", "guest", "user", "tenant", "vigie", "locataire2", "guest2-bien1", "bien1-guest",
+             "vigie-bien1", "dupont-tenant", "user.bien1", "2invite-bien", "dupont", "bien1", "12-34"]
+    t("identifiant locataire : génériques refusés", all(chk(v) for v in refus), )
+    t("identifiant locataire : propres au logement acceptés",
+      not any(chk(v) for v in ("dupont-bien1", "martin.appart2", "dupont_bien1", "durand-gite-3", "users-bien1")))
+    P = hb.PROFILES
+    t("profils principal/secondaire/client/location présents", {"principal", "secondaire", "client", "location"} <= set(P))
+    t("liaison_central pré-coché dans principal, secondaire, client, location",
+      all("liaison_central" in P[k]["steps"] for k in ("principal", "secondaire", "client", "location")))
+    t("ha_mcp : principal et secondaire oui, location jamais, client sur réponse",
+      P["principal"]["mcp"] == P["secondaire"]["mcp"] == "oui" and "ha_mcp" in P["principal"]["steps"]
+      and P["location"]["mcp"] == "jamais" and "ha_mcp" not in P["location"]["steps"]
+      and P["client"]["mcp"] == "reponse" and "ha_mcp" not in P["client"]["steps"])
+    t("famille jamais reprise chez un locataire ou un client", not P["location"]["family"] and not P["client"]["family"])
+    t("toutes les étapes des profils sont connues", all(s in hb.STEP_ORDER for p in P.values() for s in p["steps"]))
+    r = hb.Bootstrap.__new__(hb.Bootstrap)
+    r.report = [("users", "Comptes", "ok", "créés : julie"), ("hacs", "Boutique", "passé", "GitHub"),
+                ("cloudflare", "Cloudflare", "erreur", "jeton refusé cf-SECRET-123456"), ("x", "?", "ok", "")]
+    r.next_steps = [("ha_mcp", "Relier GitHub")]
+    r.secrets_out = [("julie", "MotDePasse-Julie-123")]
+    r.cur_step = "vigie"
+    hb.LOG.hide("cf-SECRET-123456")
+    items = r.recap_items(arret="réponse manquante : vigie_token MotDePasse-Julie-123")
+    t("récapitulatif : statuts fait / a_faire / echoue", [i["statut"] for i in items]
+      == ["fait", "a_faire", "echoue", "fait", "a_faire", "echoue"])
+    t("récapitulatif : schéma fermé, étapes de la liste", all(set(i) == {"type", "statut", "etape", "detail"}
+                                                              and i["etape"] in hb.RECAP_ETAPES for i in items))
+    t("récapitulatif : étape inconnue → bilan", items[3]["etape"] == "bilan" and items[3]["detail"])
+    t("récapitulatif : secrets masqués", "SECRET" not in str(items) and "MotDePasse" not in str(items))
     print(f"\n{ok}/{ok + fail} OK")
     return fail == 0
 

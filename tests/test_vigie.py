@@ -110,7 +110,9 @@ def main():
 
         # ── profils, étapes, validations ──
         t("profil « Logement loué » : étape vigie cochée par défaut", "vigie" in hb.PROFILES["location"]["steps"])
-        t("autres profils : vigie non cochée", all("vigie" not in p["steps"] for k, p in hb.PROFILES.items() if k != "location"))
+        t("profil « Client » : étape vigie cochée par défaut (1.7.0)", "vigie" in hb.PROFILES["client"]["steps"])
+        t("autres profils : vigie non cochée (sauf réponse vigie_url)", all(
+            "vigie" not in p["steps"] for k, p in hb.PROFILES.items() if k not in ("location", "client")))
         t("vigie dans la liste des étapes", "vigie" in hb.STEP_ORDER and "vigie" in hb.STEP_LABELS)
         t("reprise : « --vigie » = étape vigie seule", hb.PARTIAL_MODES["vigie"] == ("vigie",))
         ok_urls = ["https://vigie.exemple.fr", "https://vigie.exemple.fr:8443", "https://10.10.20.24", "https://v"]
