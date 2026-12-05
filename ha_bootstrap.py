@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 CONF_DIR = os.environ.get("HAB_CONF_DIR") or os.path.join(os.path.expanduser("~"), ".config", "ha-bootstrap")
 CF_API = os.environ.get("HAB_CF_API", "https://api.cloudflare.com/client/v4")
@@ -49,38 +49,54 @@ DOCKER_NET = "172.30.33.0/24"  # réseau des apps HAOS (Cloudflared)
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
 HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
+# Profils. « family » : les personnes de la famille sont reprises d'une instance à l'autre (jamais chez un locataire ou
+# un client). « mcp » : comptes claude et ha-mcp (HA-MCP) — "oui" pré-coché, "jamais" refusé même coché,
+# "reponse" seulement si la réponse client_ha_mcp le demande, "option" au choix (case HA-MCP).
 PROFILES = {
     "principal": {
         "label": "Maison principale (la famille, les appareils de la maison)",
-        "name": "Maison", "tenant": False,
-        "steps": ["general", "updates", "users", "hacs", "cloudflare"],
+        "name": "Maison", "tenant": False, "family": True, "mcp": "oui",
+        "steps": ["general", "updates", "users", "liaison_central", "hacs", "ha_mcp", "cloudflare"],
     },
     "secondaire": {
         "label": "Autre bâtiment ou résidence secondaire",
-        "name": "Résidence secondaire", "tenant": False,
-        "steps": ["general", "updates", "users", "hacs", "cloudflare"],
+        "name": "Résidence secondaire", "tenant": False, "family": True, "mcp": "oui",
+        "steps": ["general", "updates", "users", "liaison_central", "hacs", "ha_mcp", "cloudflare"],
     },
     "location": {
         "label": "Logement loué (compte du locataire, séparé du reste)",
-        "name": "Location", "tenant": True,
-        "steps": ["general", "updates", "users", "hacs", "vigie", "cloudflare"],
+        "name": "Location", "tenant": True, "family": False, "mcp": "jamais",
+        "steps": ["general", "updates", "users", "liaison_central", "hacs", "vigie", "cloudflare"],
+    },
+    "client": {
+        "label": "Client (particulier ou TPE, comptes du client seulement)",
+        "name": "Client", "tenant": False, "family": False, "mcp": "reponse",
+        "steps": ["general", "updates", "users", "liaison_central", "hacs", "vigie", "cloudflare"],
     },
     "centrale": {
         "label": "Centrale (regarde plusieurs autres instances)",
-        "name": "Centrale", "tenant": False,
+        "name": "Centrale", "tenant": False, "family": True, "mcp": "option",
         "steps": ["general", "updates", "users", "hacs", "remote_ha", "liaisons", "cloudflare"],
     },
     "perso": {
         "label": "Personnalisé (je coche moi-même)",
-        "name": "Home Assistant", "tenant": False,
+        "name": "Home Assistant", "tenant": False, "family": True, "mcp": "option",
         "steps": ["general", "updates", "users"],
     },
 }
+# Identifiant du locataire : ces mots (chiffres retirés) sont refusés dans chaque partie de l'identifiant.
+TENANT_FORBIDDEN = ("locataire", "invite", "guest", "user", "tenant", "vigie")
+LIAISON_CENTRAL = "liaison-central"     # compte lu par la centrale (non admin, réseau local seulement)
+RESERVED_USERNAMES = {"ha-mcp", LIAISON_CENTRAL, "vigie"}
+# Récapitulatif final (lignes JSON lues par Vigie) : schéma fermé.
+RECAP_STATUTS = ("fait", "echoue", "a_faire")
+RECAP_PROFILS = ("principal", "secondaire", "location", "client", "centrale", "perso", "reprise")
 
 STEP_LABELS = {
     "general": "Réglages généraux (nom, France, €, fuseau, unités)",
     "updates": "Mises à jour (Supervisor, Core, OS)",
     "users": "Comptes des personnes (saisis à l'écran)",
+    "liaison_central": "Compte liaison-central (lu par la centrale : non admin, réseau local seulement)",
     "hacs": "Boutique : Marketplace intégrée (ou HACS si HA < 2026.11)",
     "ha_mcp": "HA-MCP : laisser Claude (claude.ai) lire et régler cette instance",
     "acces_distant": "Accès distant (intégration privée Basilik41, jeton GitHub requis)",
@@ -89,8 +105,11 @@ STEP_LABELS = {
     "vigie": "Vigie : poser l'intégration et la relier (adresse et jeton donnés par Vigie)",
     "cloudflare": "Accès depuis l'extérieur par Cloudflare (tunnel, DNS, protection)",
 }
-STEP_ORDER = ["general", "updates", "users", "hacs", "ha_mcp", "acces_distant", "remote_ha", "liaisons", "vigie",
-              "cloudflare"]
+STEP_ORDER = ["general", "updates", "users", "liaison_central", "hacs", "ha_mcp", "acces_distant", "remote_ha",
+              "liaisons", "vigie", "cloudflare"]
+# « etape » des lignes du récapitulatif : liste fermée
+RECAP_ETAPES = tuple(STEP_ORDER) + ("cible", "connexion", "instantane", "sauvegarde", "sauvegarde_programmee",
+                                    "downloads", "restart", "bilan")
 VIGIE_URL_RE = re.compile(r"^https://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$")
 PARTIAL_MODES = {"liaisons": ("hacs", "remote_ha", "liaisons"), "vigie": ("vigie",)}  # reprise : une partie seulement
 NOTHING_ENTITY = "sun.hab_liste_blanche_a_definir"  # filtre initial : aucune entité importée
@@ -104,6 +123,10 @@ class Abort(Exception):
 
 class StepSkipped(Exception):
     """Étape volontairement passée (raison dans le message)."""
+
+
+class GitHubPending(Exception):
+    """Validation GitHub (code à saisir sur github.com) non faite : la Marketplace / HACS attend, le reste continue."""
 
 
 class NetError(Exception):
@@ -177,9 +200,14 @@ class UI:
         self.scripted = False
         path = os.environ.get("HAB_ANSWERS")
         if path:
-            with open(path) as f:
-                self.answers = json.load(f)
             self.scripted = True
+            try:
+                with open(path) as f:       # un tube (/dev/fd/N, FIFO) : lu une seule fois, rien n'est écrit
+                    self.answers = json.load(f)
+            except (OSError, ValueError) as e:
+                raise Abort(f"réponses HAB_ANSWERS illisibles ({e.__class__.__name__})") from None
+            if not isinstance(self.answers, dict):
+                raise Abort("réponses HAB_ANSWERS : un objet JSON {clé: réponse} est attendu")
         self.whip = (not self.scripted and shutil.which("whiptail") is not None
                      and sys.stdin.isatty() and sys.stdout.isatty())
         self.asked: list[str] = []
@@ -187,6 +215,7 @@ class UI:
     # -- mode test --
     def _scripted(self, key: str, default):
         self.asked.append(key)
+        LOG.write(f"[clé {key}]" + ("" if key in self.answers else " (par défaut)"))  # jamais la valeur
         if key in self.answers:
             v = self.answers[key]
             if isinstance(v, list):
@@ -350,6 +379,7 @@ class UI:
     def checklist(self, key: str, title: str, text: str, items: list[tuple[str, str, bool]]) -> list[str]:
         if self.scripted:
             self.asked.append(key)
+            LOG.write(f"[clé {key}]" + ("" if key in self.answers else " (par défaut)"))
             print(f"\n== {title} ==\n{text}\n" + "\n".join(f"  [{'x' if on else ' '}] {lab}" for _, lab, on in items),
                   flush=True)
             v = self.answers.get(key, [t for t, _, on in items if on])
@@ -1313,13 +1343,31 @@ class Bootstrap:
         self.instance_name = ""
         self.instance_slug = ""
         self.steps: list[str] = []
-        self.report: list[tuple[str, str, str]] = []
+        self.report: list[tuple[str, str, str, str]] = []     # (étape, titre, ok|passé|erreur, détail)
         self.secrets_out: list[tuple[str, str]] = []
         self.need_restart = False
         self.webhook_path: str | None = None
         self.public_host: str | None = None
-        self.next_steps: list[str] = []
+        self.next_steps: list[tuple[str, str]] = []          # (étape, texte)
         self.revealed: list[tuple[str, str]] = []
+        self.cur_step = "cible"
+
+    # -- bilan --
+    def rep(self, sid: str, title: str, state: str, detail: str):
+        self.report.append((sid, title, state, detail))
+
+    def todo(self, text: str, sid: str | None = None, first: bool = False):
+        item = (sid or self.cur_step, text)
+        if item not in self.next_steps:
+            self.next_steps.insert(0, item) if first else self.next_steps.append(item)
+
+    def account_password(self, key: str, who: str) -> tuple[str, bool]:
+        """Mot de passe d'un compte technique. Lancé par Vigie (HAB_ANSWERS) : lu dans la réponse `key` (12 caractères
+        au moins), jamais affiché. À l'écran : généré. Renvoie (mot de passe, fourni_par_les_réponses)."""
+        if self.ui.scripted:
+            return self.ui.ask(key, "Mot de passe", f"Mot de passe du compte {who} :", secret=True,
+                               validate=lambda v: None if len(v) >= 12 else "12 caractères minimum."), True
+        return gen_password(), False
 
     # -- sauvegardes locales --
     def save_conf(self):
@@ -1339,6 +1387,13 @@ class Bootstrap:
         """Affiche des mots de passe AUSSITÔT créés, en grand, et attend « noté »."""
         if not items:
             return
+        if self.ui.scripted:
+            # Lancé par Vigie : aucun mot de passe sur la sortie (lue et gardée par Vigie). Ceux que Vigie ne
+            # connaît pas (générés ici) sont signalés « à faire » dans le récapitulatif, sans leur valeur.
+            for who, _ in items:
+                self.todo(f"Mot de passe de « {who} » créé mais non transmis : le renouveler "
+                          "(Paramètres → Personnes → Utilisateurs) ou le fournir dans les réponses.")
+            return
         block = "\n".join(f"  {who}\n      ➜  {pwd}" for who, pwd in items)
         bar = "═" * 64
         print(f"\n\033[1;33m{bar}\n  ⚠  MOTS DE PASSE À NOTER MAINTENANT (enregistrés nulle part)\n{bar}\033[0m\n"
@@ -1352,16 +1407,19 @@ class Bootstrap:
             pass
 
     # -- exécution d'une étape avec reprise --
-    def run_step(self, sid: str, title: str, fn) -> bool:
+    def run_step(self, sid: str, title: str, fn, optional: bool = False) -> bool:
+        """`optional` : étape facultative (boutique) ; lancé par Vigie sans réponse error.<sid>, un échec est noté et
+        l'installation continue au lieu de s'arrêter."""
+        self.cur_step = sid
         while True:
             self.ui.section(title)
             try:
                 res = fn()
-                self.report.append((title, "ok", res or "fait"))
+                self.rep(sid, title, "ok", res or "fait")
                 return True
             except StepSkipped as e:
                 self.ui.warn(f"passé : {e}")
-                self.report.append((title, "passé", str(e)))
+                self.rep(sid, title, "passé", str(e))
                 return False
             except Abort:
                 raise
@@ -1369,15 +1427,21 @@ class Bootstrap:
                 LOG.write(traceback.format_exc())
                 msg = LOG.clean(str(e))
                 self.ui.warn(msg)
+                default = ("skip" if optional else None) if self.ui.scripted else "retry"
                 choice = self.ui.menu(f"error.{sid}", "Problème", f"{title}\n\n{msg}\n\nQue faire ?",
                                       [("retry", "Réessayer"), ("skip", "Passer cette étape"),
-                                       ("stop", "Arrêter (relançable plus tard)")],
-                                      None if self.ui.scripted else "retry")
+                                       ("stop", "Arrêter (relançable plus tard)")], default)
                 if choice == "skip":
-                    self.report.append((title, "erreur", msg))
+                    self.rep(sid, title, "erreur", msg)
                     return False
                 if choice == "stop":
                     raise Abort(f"Arrêt sur : {title}")
+                tries = getattr(self, "_tries", {})
+                tries[sid] = tries.get(sid, 0) + 1
+                self._tries = tries
+                if self.ui.scripted and tries[sid] >= 3:  # « retry » sans fin impossible sans personne devant l'écran
+                    self.rep(sid, title, "erreur", msg)
+                    raise Abort(f"Arrêt sur : {title} (trois essais)")
 
     # ═════════════ 1. cible ═════════════
     def choose_target(self):
@@ -1389,6 +1453,8 @@ class Bootstrap:
             guess = next((v["vmid"] for v in reversed(vms) if "haos" in v["name"].lower() or "home" in v["name"].lower()), None)
             choice = self.ui.menu("target", "Quelle instance ?", "Choisis la VM Home Assistant à préparer :", items, guess or "url")
             if choice == "new":
+                if self.ui.scripted:
+                    raise Abort("création de VM impossible en mode réponses : donner target (vmid) ou HAB_URL")
                 choice = self.create_vm()
             if choice != "url":
                 self.vmid = choice
@@ -1472,7 +1538,7 @@ class Bootstrap:
         try:
             self.pve.snapshot(self.vmid, name, f"ha-bootstrap : {desc}")
             self.ui.ok(f"Instantané {name}")
-            self.report.append((f"Instantané « {desc} »", "ok", name))
+            self.rep("instantane", f"Instantané « {desc} »", "ok", name)
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             self.ui.warn(f"instantané impossible : {e}")
             unsupported = "not available" in str(e) or "not supported" in str(e)
@@ -1519,10 +1585,11 @@ class Bootstrap:
                 raise Abort("Arrêt : pas de point de retour")
             return
         self.ui.ok(f"Sauvegarde complète sur {store}")
-        self.report.append((f"Sauvegarde « {desc} »", "ok", f"stockage {store} (Proxmox → VM → Sauvegarde → Restaurer)"))
+        self.rep("sauvegarde", f"Sauvegarde « {desc} »", "ok", f"stockage {store} (Proxmox → VM → Sauvegarde → Restaurer)")
 
     def backup_schedule(self):
         """Sauvegarde automatique de la VM par Proxmox (une bonne fois pour toutes)."""
+        self.cur_step = "sauvegarde_programmee"
         if not (self.vmid and self.pve.available and shutil.which("pvesh")):
             return
         try:
@@ -1542,7 +1609,7 @@ class Bootstrap:
         if cover:
             j = cover[0]
             self.ui.ok(f"Sauvegarde programmée déjà en place pour la VM {vm} ({j.get('schedule')} → {j.get('storage')})")
-            self.report.append(("Sauvegarde programmée", "ok", f"déjà en place : {j.get('schedule')} → {j.get('storage')}"))
+            self.rep("sauvegarde_programmee", "Sauvegarde programmée", "ok", f"déjà en place : {j.get('schedule')} → {j.get('storage')}")
             return
         if any(j.get("pool") for j in jobs):
             self.ui.warn("une sauvegarde programmée vise un pool : vérifie qu'il contient cette VM")
@@ -1550,14 +1617,14 @@ class Bootstrap:
                              f"Aucune sauvegarde programmée ne couvre la VM {vm}.\n\n"
                              "En programmer une maintenant, une bonne fois pour toutes ?\n"
                              "(Proxmox la fera tout seul, VM allumée, et gardera un historique.)", default=True):
-            self.next_steps.append(f"Aucune sauvegarde programmée pour la VM {vm} : Proxmox → Centre de données → Sauvegarde.")
+            self.todo(f"Aucune sauvegarde programmée pour la VM {vm} : Proxmox → Centre de données → Sauvegarde.")
             return
         try:
             stores = self.pve.backup_storages()
         except (OSError, subprocess.TimeoutExpired):
             stores = []
         if not stores:
-            self.next_steps.append("Sauvegarde programmée impossible : aucun stockage Proxmox n'accepte les sauvegardes "
+            self.todo("Sauvegarde programmée impossible : aucun stockage Proxmox n'accepte les sauvegardes "
                                    "(Centre de données → Stockage → contenu « Sauvegarde VZDump »).")
             return
         others = [j for j in jobs if not j.get("all") and j.get("vmid") and str(j.get("enabled", 1)) != "0"]
@@ -1597,10 +1664,10 @@ class Bootstrap:
                 detail = f"{when} → {store} ({keep})"
         except (RuntimeError, ValueError, StopIteration, subprocess.TimeoutExpired) as e:
             self.ui.warn(f"sauvegarde programmée non créée : {e}")
-            self.next_steps.append(f"Sauvegarde programmée à créer : Proxmox → Centre de données → Sauvegarde ({e}).")
+            self.todo(f"Sauvegarde programmée à créer : Proxmox → Centre de données → Sauvegarde ({e}).")
             return
         self.ui.ok(f"Sauvegarde programmée : {detail}")
-        self.report.append(("Sauvegarde programmée", "ok", detail))
+        self.rep("sauvegarde_programmee", "Sauvegarde programmée", "ok", detail)
 
     # ═════════════ 2. connexion ═════════════
     def wait_reachable(self):
@@ -1632,6 +1699,7 @@ class Bootstrap:
                 time.sleep(10)
 
     def connect(self):
+        self.cur_step = "connexion"
         self.ui.section("Connexion")
         status = self.wait_reachable()
         if status is not None and not status.get("user"):
@@ -1694,7 +1762,9 @@ class Bootstrap:
         while True:
             p1 = self.ui.ask(f"{key}_password", "Mot de passe", "Mot de passe (12 caractères minimum) :", secret=True,
                              validate=lambda v: None if len(v) >= 12 else "12 caractères minimum.")
-            p2 = self.ui.ask(f"{key}_password2", "Mot de passe", "Encore une fois :", secret=True)
+            # lancé par Vigie : la confirmation est facultative (reprend la première réponse)
+            p2 = self.ui.ask(f"{key}_password2", "Mot de passe", "Encore une fois :", secret=True,
+                             default=p1 if self.ui.scripted else "")
             if p1 == p2:
                 return p1
             self.ui.error_box(key, "Différents", "Les deux saisies ne correspondent pas.")
@@ -1743,17 +1813,40 @@ class Bootstrap:
                                          default=default_name)
         self.instance_slug = slugify(self.instance_name)
         remembered = self.conf.get(f"steps.{self.profile}")
-        chosen = remembered if isinstance(remembered, list) else prof["steps"]
-        items = [(s, STEP_LABELS[s], s in chosen) for s in STEP_ORDER]
+        if self.ui.scripted or not isinstance(remembered, list):
+            chosen = list(prof["steps"])      # lancé par Vigie : toujours les étapes du profil (ou la réponse steps)
+        else:
+            chosen = list(remembered)
+            if not self.conf.get(f"steps.{self.profile}.v"):  # choix retenu avant 1.7.0 : nouvelles étapes du profil
+                chosen += [x for x in ("liaison_central", "ha_mcp") if x in prof["steps"] and x not in chosen]
+        if self.ui.scripted and self.ui.answers.get("vigie_url") and "vigie" not in chosen:
+            chosen.append("vigie")  # Vigie a donné son adresse : étape vigie pré-cochée, quel que soit le profil
+        if prof["mcp"] == "jamais":
+            chosen = [s for s in chosen if s != "ha_mcp"]
+        items = [(s, STEP_LABELS[s], s in chosen) for s in STEP_ORDER
+                 if self.ui.scripted or not (s == "ha_mcp" and prof["mcp"] in ("jamais", "reponse"))]
         self.steps = self.ui.checklist("steps", "Ce qui sera fait",
                                        "Espace pour cocher / décocher, Entrée pour valider.\n"
                                        "Tout est relançable : une étape déjà faite est simplement vérifiée.", items)
         if not self.steps:
             raise Abort("Rien de coché.")
+        # comptes claude et ha-mcp (HA-MCP) selon le profil
+        if prof["mcp"] == "jamais" and "ha_mcp" in self.steps:
+            self.steps.remove("ha_mcp")
+            self.ui.warn("HA-MCP retiré : jamais de compte claude ni ha-mcp dans un logement loué")
+        elif prof["mcp"] == "reponse":
+            self.steps = [s for s in self.steps if s != "ha_mcp"]
+            if self.ui.yesno("client_ha_mcp", "Accès de Claude",
+                             "Ce client veut-il que Claude (claude.ai) lise et règle son Home Assistant ?\n\n"
+                             "Oui : comptes claude et ha-mcp, et HA-MCP. Non (par défaut) : aucun des deux.",
+                             default=False):
+                self.steps.append("ha_mcp")
+        self.steps = [s for s in STEP_ORDER if s in self.steps]
         if "liaisons" in self.steps and "remote_ha" not in self.steps:
             self.steps.append("remote_ha")  # une liaison a besoin de Remote Home Assistant ici
         self.conf["last_profile"] = self.profile
         self.conf[f"steps.{self.profile}"] = self.steps
+        self.conf[f"steps.{self.profile}.v"] = VERSION
         self.save_conf()
         self.remember_instance()
 
@@ -1849,8 +1942,9 @@ class Bootstrap:
     def ask_person(self, tenant: bool, taken: set) -> dict:
         role = "locataire" if tenant else "personne"
         name = self.ui.ask("people.name", "Nouveau compte", f"Prénom ou nom affiché de la {role} :")
-        hint = ("Identifiant UNIQUE (ex. dupont-appart2) : jamais « locataire » ou « invite »,\n"
-                "sinon deux logements reliés à la même centrale confondraient les comptes."
+        hint = ("Identifiant PROPRE AU LOGEMENT, nom puis logement (ex. dupont-bien1) : jamais « locataire »,\n"
+                "« invite », « guest », « user », « tenant » ni « vigie », sinon deux logements reliés à la même\n"
+                "centrale confondraient les comptes."
                 if tenant else
                 "Identifiant de connexion. Si cette personne a déjà un compte sur une autre de tes\n"
                 "instances Home Assistant, mets le MÊME (les instances se reconnaissent par lui).")
@@ -1859,10 +1953,12 @@ class Bootstrap:
             err = self.check_username(v)
             if err:
                 return err
-            if v in taken:
+            if v.casefold() in taken:
                 return "Cet identifiant est déjà pris."
-            if tenant and v in ("locataire", "invite", "guest", "user", "tenant"):
-                return "Trop générique : ajoute le nom et le logement."
+            if v.casefold() in RESERVED_USERNAMES or v.casefold() == self.conf.get("claude_username", "claude"):
+                return "Identifiant réservé à un compte technique."
+            if tenant:
+                return self.check_tenant_username(v)
             return None
         base = slugify(name)[:20] + (f"-{self.instance_slug}" if tenant else "")
         username = self.ui.ask("people.username", f"Compte de {name}", hint, default=base[:32], validate=check)
@@ -1872,7 +1968,24 @@ class Bootstrap:
         remote = self.ui.yesno("people.remote", f"Compte de {name}",
                                f"{name} peut-il se connecter depuis l'extérieur (4G, ailleurs) ?\n\n"
                                "Non = seulement sur le Wi-Fi de la maison.", default=True)
-        return {"name": name, "username": username, "admin": admin, "local_only": not remote, "person": True}
+        p = {"name": name, "username": username, "admin": admin, "local_only": not remote, "person": True}
+        if self.ui.scripted and self.ui.answers.get("people.password") not in (None, [], ""):  # donné par Vigie : jamais affiché
+            p["given"] = True
+            p["password"] = self.ui.ask("people.password", f"Compte de {name}", "Mot de passe :", secret=True,
+                                        validate=lambda v: None if len(v) >= 12 else "12 caractères minimum.")
+        return p
+
+    @staticmethod
+    def check_tenant_username(v: str) -> str | None:
+        """Identifiant du locataire propre au logement : au moins deux parties (nom, logement), aucune générique."""
+        parts = [x for x in re.split(r"[._-]+", v.casefold()) if x]
+        for x in parts:
+            if x.rstrip("0123456789") in TENANT_FORBIDDEN or x.lstrip("0123456789") in TENANT_FORBIDDEN:
+                return (f"« {x} » est interdit (locataire, invite, guest, user, tenant, vigie) : "
+                        "l'identifiant doit être propre au logement, ex. dupont-bien1.")
+        if len(parts) < 2 or not any(any(c.isalpha() for c in x) for x in parts):
+            return "Forme attendue : nom puis logement, ex. dupont-bien1."
+        return None
 
     def step_users(self):
         users = self.ha.call("config/auth/list")
@@ -1880,10 +1993,12 @@ class Bootstrap:
         persons = self.ha.call("person/list")
         person_users = {p.get("user_id") for p in (persons.get("storage") or []) + (persons.get("config") or [])}
         tenant = PROFILES[self.profile]["tenant"]
+        family = PROFILES[self.profile]["family"]
         wanted: list[dict] = []
         present = [u for u in users if u.get("username") and not u.get("system_generated")]
         current = ", ".join(f"{u['name']} ({u['username']})" for u in present) or "aucun"
-        last = [] if tenant else [p for p in self.conf.get("people", []) if p.get("username", "").casefold() not in by_name]
+        last = [] if not family else [p for p in self.conf.get("people", [])
+                                      if p.get("username", "").casefold() not in by_name]
         if last:
             liste = "\n".join(f"  • {p['name']} ({p['username']}{', admin' if p.get('admin') else ''})" for p in last)
             if self.ui.yesno("people.reuse", "Mêmes personnes ?",
@@ -1891,7 +2006,7 @@ class Bootstrap:
                              f"Lors d'une instance précédente, tu as créé :\n{liste}\n\n"
                              "Créer les mêmes comptes ici (mêmes identifiants) ?", default=True):
                 wanted += [dict(p, person=True) for p in last]
-        renewable = [u for u in present if not u.get("is_owner") and u["username"] != "ha-mcp"]
+        renewable = [u for u in present if not u.get("is_owner") and u["username"].casefold() not in RESERVED_USERNAMES]
         while renewable and self.ui.yesno("people.renew", "Mot de passe perdu ?",
                                           f"Comptes déjà présents : {current}\n\n"
                                           "Donner un nouveau mot de passe à l'un d'eux (mot de passe perdu ou jamais vu) ?",
@@ -1919,55 +2034,94 @@ class Bootstrap:
             wanted.append(p)
             taken.add(p["username"])
             first = False
-        if not tenant:
+        if family:
             known = {p["username"]: p for p in self.conf.get("people", [])}
             for w in wanted:
                 known[w["username"]] = {k: w[k] for k in ("name", "username", "admin", "local_only") if k in w}
             self.conf["people"] = list(known.values())
-        if "ha_mcp" in self.steps:
+        if "ha_mcp" in self.steps and PROFILES[self.profile]["mcp"] != "jamais":
             claude_user = self.conf.get("claude_username", "claude")
             if claude_user.casefold() not in by_name:
                 claude_user = self.ui.ask("claude_username", "Compte pour claude.ai",
                                           "Identifiant du compte que claude.ai utilisera pour se connecter\n"
                                           "(tu le saisiras en ajoutant le connecteur) :",
                                           default=claude_user, validate=lambda v: self.check_username(v) or (
-                                              "Déjà pris." if v in taken else None))
+                                              "Déjà pris." if v in taken or v in RESERVED_USERNAMES else None))
             self.conf["claude_username"] = claude_user
-            wanted.append({"name": "Claude", "username": claude_user, "admin": True, "person": False, "show": True})
+            cpwd, cgiven = self.account_password("claude_password", claude_user)
+            spwd, sgiven = self.account_password("ha_mcp_password", "ha-mcp")
+            wanted.append({"name": "Claude", "username": claude_user, "admin": True, "local_only": False,
+                           "person": False, "show": True, "enforce": True,
+                           "password": cpwd, "given": cgiven})
             wanted.append({"name": "HA-MCP Server", "username": "ha-mcp", "admin": True, "local_only": True,
-                           "person": False, "show": False, "service": True})
+                           "person": False, "show": False, "service": True, "enforce": True,
+                           "password": spwd, "given": sgiven})
         self.save_conf()
-        made, kept = [], []
+        made, kept, shown = [], [], False
         for w in wanted:
-            existing = by_name.get(w["username"].casefold())
-            if existing:
-                kept.append(w["username"])
-                user_id = existing["id"]
-            else:
-                pwd = gen_password()
-                res = self.ha.call("config/auth/create", name=w["name"],
-                                   group_ids=["system-admin" if w["admin"] else "system-users"],
-                                   local_only=bool(w.get("local_only")))
-                user_id = res["user"]["id"]
-                try:
-                    self.ha.call("config/auth_provider/homeassistant/create", user_id=user_id,
-                                 username=w["username"], password=pwd)
-                except HAError:
-                    self.ha.call("config/auth/delete", user_id=user_id)  # pas de compte orphelin
-                    raise
-                made.append(w["username"])
-                if w.get("service"):
-                    self.service_password = pwd
-                elif w.get("show", True):
-                    item = (f"{w['name']} — identifiant : {w['username']}", pwd)
-                    self.secrets_out.append(item)
-                    self.reveal([item], "secret")
+            created, user_id = self.ensure_account(w, by_name)
+            (made if created else kept).append(w["username"])
+            shown = shown or (created and w.get("show", True) and not w.get("given") and not w.get("service"))
             if w.get("person") and user_id not in person_users:
                 self.ha.call("person/create", name=w["name"], user_id=user_id)
-        if made:
-            self.next_steps.append("Donne à chacun son mot de passe provisoire (écran suivant) ; "
-                                   "il le changera dans son profil.")
+        if shown and not self.ui.scripted:
+            self.todo("Donne à chacun son mot de passe provisoire (écran suivant) ; il le changera dans son profil.")
         return f"créés : {', '.join(made) or 'aucun'} ; déjà là : {', '.join(kept) or 'aucun'}"
+
+    def ensure_account(self, w: dict, by_name: dict | None = None) -> tuple[bool, str]:
+        """Crée le compte `w` s'il manque. Compte technique (`enforce`) déjà présent : droits remis comme attendu
+        (administrateur ou non, réseau local seulement ou non) et, si le mot de passe vient des réponses, il est
+        remis à cette valeur (le compte propriétaire seul le peut). Renvoie (créé, user_id)."""
+        if by_name is None:
+            by_name = {(u.get("username") or "").casefold(): u for u in self.ha.call("config/auth/list")
+                       if u.get("username")}
+        group = "system-admin" if w["admin"] else "system-users"
+        existing = by_name.get(w["username"].casefold())
+        if existing:
+            user_id = existing["id"]
+            if w.get("enforce"):
+                if existing.get("group_ids") != [group] or bool(existing.get("local_only")) != bool(w["local_only"]) \
+                        or existing.get("is_active") is False:
+                    self.ha.call("config/auth/update", user_id=user_id, group_ids=[group],
+                                 local_only=bool(w["local_only"]), is_active=True)
+                    self.ui.ok(f"Compte {w['username']} remis en « {'administrateur' if w['admin'] else 'non administrateur'}"
+                               f"{', réseau local seulement' if w['local_only'] else ''} »")
+                if w.get("given"):
+                    if not self.me.get("is_owner"):
+                        raise HAError("users", f"le compte {w['username']} existe : seul le compte propriétaire peut "
+                                      "lui remettre le mot de passe donné")
+                    self.ha.call("config/auth_provider/homeassistant/admin_change_password", user_id=user_id,
+                                 password=w["password"])
+                    if w.get("service"):
+                        self.service_password = w["password"]
+            return False, user_id
+        pwd = w.get("password") or gen_password()
+        res = self.ha.call("config/auth/create", name=w["name"], group_ids=[group], local_only=bool(w.get("local_only")))
+        user_id = res["user"]["id"]
+        try:
+            self.ha.call("config/auth_provider/homeassistant/create", user_id=user_id,
+                         username=w["username"], password=pwd)
+        except HAError:
+            self.ha.call("config/auth/delete", user_id=user_id)  # pas de compte orphelin
+            raise
+        if w.get("service"):
+            self.service_password = pwd
+        elif w.get("show", True) and not w.get("given"):
+            item = (f"{w['name']} — identifiant : {w['username']}", pwd)
+            self.secrets_out.append(item)
+            self.reveal([item], "secret")
+        return True, user_id
+
+    # -- compte lu par la centrale --
+    def step_liaison_central(self):
+        """Compte liaison-central : non administrateur, réseau local seulement, sans personne. La centrale s'en sert
+        pour lire cette instance (Remote Home Assistant). Mot de passe lu dans les réponses quand Vigie lance."""
+        pwd, given = self.account_password("liaison_central_password", LIAISON_CENTRAL)
+        w = {"name": "Liaison Centrale", "username": LIAISON_CENTRAL, "admin": False, "local_only": True,
+             "person": False, "show": True, "enforce": True, "password": pwd, "given": given}
+        created, _ = self.ensure_account(w)
+        return (f"{LIAISON_CENTRAL} {'créé' if created else 'déjà là, vérifié'} "
+                "(non administrateur, réseau local seulement)")
 
     # -- apps (add-ons) --
     def store_addon(self, base_slug: str, repo_urls: list[str] | None = None) -> dict:
@@ -2045,9 +2199,14 @@ class Bootstrap:
         return self._store_kind
 
     def step_store(self):
-        if self.store_kind() == "marketplace":
-            return self.marketplace_ready()
-        return self.legacy_hacs()
+        """Facultative : sans validation GitHub, l'installation continue et le note dans le récapitulatif."""
+        try:
+            if self.store_kind() == "marketplace":
+                return self.marketplace_ready()
+            return self.legacy_hacs()
+        except GitHubPending as e:
+            self.todo(str(e))
+            raise StepSkipped(str(e))
 
     def marketplace_ready(self) -> str:
         deadline = time.time() + 600
@@ -2118,7 +2277,15 @@ class Bootstrap:
         raise HAError("hacs", "catalogue HACS non chargé en 10 min")
 
     def github_device(self, fid: str, r: dict, done, who: str):
-        """Fait suivre le code GitHub à saisir, attend l'autorisation."""
+        """Fait suivre le code GitHub à saisir, attend l'autorisation. Sans validation (lancé par Vigie sans
+        github_attendre, ou délai dépassé) : GitHubPending, l'installation continue."""
+        pending = (f"Relier {who} à GitHub : Paramètres → Appareils et services → {who.removeprefix('la ')} → Reconfigurer "
+                   "(code à saisir sur github.com/login/device), puis relancer ha-bootstrap pour finir.")
+        if self.ui.scripted and not self.ui.yesno("github_attendre", "GitHub",
+                                                  "Attendre la validation GitHub (code sur github.com) ?",
+                                                  default=False):
+            self.ha.flow_abort(fid)
+            raise GitHubPending(pending)
         try:
             if not r or r.get("type") not in ("progress", "progress_done"):
                 raise HAError("github", f"étape inattendue : {r}")
@@ -2142,7 +2309,7 @@ class Bootstrap:
                     raise HAError("github", f"GitHub a refusé : {r.get('reason')}")
                 time.sleep(4)
             if not done():
-                raise HAError("github", "autorisation GitHub non reçue en 15 min : relance l'étape")
+                raise GitHubPending(pending)
         except Exception:
             self.ha.flow_abort(fid)
             raise
@@ -2211,15 +2378,22 @@ class Bootstrap:
 
     # -- téléchargements groupés, puis un seul redémarrage --
     def step_downloads(self):
-        out = []
-        if "ha_mcp" in self.steps and not self.ha.has_integration("ha_mcp_tools"):
-            self.require_store()
-            out.append(self.store_install(HA_MCP_REPOS))
-        if "remote_ha" in self.steps and not self.ha.has_integration("remote_homeassistant"):
-            self.require_store()
-            out.append(self.store_install([REMOTE_HA_REPO]))
+        out, pending = [], False
+        for sid, dom, names in (("ha_mcp", "ha_mcp_tools", HA_MCP_REPOS), ("remote_ha", "remote_homeassistant",
+                                                                             [REMOTE_HA_REPO])):
+            if sid not in self.steps or self.ha.has_integration(dom):
+                continue
+            try:
+                self.require_store()
+                out.append(self.store_install(names))
+            except (GitHubPending, StepSkipped) as e:   # boutique facultative : on continue sans cette intégration
+                self.todo(f"{names[0]} non installé : {e}", sid)
+                out.append(f"{names[0]} : en attente de la boutique")
+                pending = True
         if "acces_distant" in self.steps:
             out.append(self.install_acces_distant())
+        if pending:   # noté « à faire » ; le redémarrage prévu pour le reste a lieu quand même
+            raise StepSkipped("; ".join(out))
         return "; ".join(out) or "rien à télécharger"
 
     def install_acces_distant(self) -> str:
@@ -2544,7 +2718,7 @@ class Bootstrap:
                 break
             time.sleep(5)
         else:
-            self.next_steps.append("HA-MCP : chemin du webhook non lu ; il est dans Intégrations → HA-MCP Server → Configurer.")
+            self.todo("HA-MCP : chemin du webhook non lu ; il est dans Intégrations → HA-MCP Server → Configurer.")
         if self.webhook_path:
             self.conf[f"webhook.{self.instance_slug}"] = self.webhook_path
             self.save_conf()
@@ -2624,15 +2798,15 @@ class Bootstrap:
                                                     "prefix": inst["entity_prefix"]}
         self.save_conf()
         if any(not i.get("keep") for i in instances):
-            self.next_steps.append(
+            self.todo(
                 "Liaisons créées SANS rien importer (filtre restrictif). Choisis ce que cette instance doit voir : "
                 "Paramètres → Intégrations → Remote Home-Assistant → Configurer, ou demande-le à Claude.")
         for i in instances:
             if i.get("keep"):
-                self.next_steps.append(f"{i['name']} : la liaison utilise maintenant le compte « {i['account']} ». "
+                self.todo(f"{i['name']} : la liaison utilise maintenant le compte « {i['account']} ». "
                                        f"Si l'ancienne utilisait un autre compte (ex. « Liaison ») sur {i['name']}, "
                                        "son ancien jeton ne sert plus : supprime-le dans le profil de ce compte → Sécurité.")
-        self.next_steps.append("Couper une liaison : supprime le compte " + ", ".join(
+        self.todo("Couper une liaison : supprime le compte " + ", ".join(
             sorted({f"« {i['account']} » sur {i['name']}" for i in instances})) + " (Paramètres → Personnes → Utilisateurs).")
         return ", ".join(made + done)
 
@@ -2959,7 +3133,7 @@ class Bootstrap:
             if fid:
                 self.ha.flow_abort(fid)
             raise
-        self.next_steps.append("Accès distant : code des réglages, Wi-Fi et sites reliés → je m'en occupe par le MCP.")
+        self.todo("Accès distant : code des réglages, Wi-Fi et sites reliés → je m'en occupe par le MCP.")
         return "mode « réglages » (certificats gérés par l'instance principale)"
 
     # -- Cloudflare --
@@ -3053,7 +3227,7 @@ class Bootstrap:
         steps.append(verdict)
         if self.cf_mode == "mtls":
             if "acces_distant" in self.steps:
-                self.next_steps.append("Certificats des appareils : avec l'intégration Accès distant de l'instance principale.")
+                self.todo("Certificats des appareils : avec l'intégration Accès distant de l'instance principale.")
             else:
                 made = self.device_certs(cf, zid, host)
                 if made:
@@ -3348,21 +3522,21 @@ class Bootstrap:
         self.conf[f"waf_merge.{zid}"] = True
         self.save_conf()
         names = " et ".join(f"« {r.get('description')} »" for r, _ in changes) or "tes règles"
-        self.next_steps.append(f"Règles Cloudflare : {host} est maintenant dans {names}. Si tu remplaces un jour ces "
+        self.todo(f"Règles Cloudflare : {host} est maintenant dans {names}. Si tu remplaces un jour ces "
                                "règles à la main (ex. depuis une carte Accès distant), relance ha-bootstrap : il remettra l'hôte.")
         self.ui.ok(f"{host} ajouté dans tes règles existantes")
         return f"{host} ajouté dans {len(changes)} règle(s) existante(s)" + (f", {len(partial)} doublon retiré" if partial else "")
 
     def device_certs(self, cf: Cloudflare, zid: str, host: str) -> int:
         if not shutil.which("openssl"):
-            self.next_steps.append("Certificats : openssl absent ; crée-les dans Cloudflare → SSL/TLS → Certificats clients.")
+            self.todo("Certificats : openssl absent ; crée-les dans Cloudflare → SSL/TLS → Certificats clients.")
             return 0
         d = os.path.join(CONF_DIR, "certificats", host)
         made = 0
         while self.ui.yesno("cert.add", "Certificats des appareils",
                             "Chaque téléphone, tablette ou PC qui ouvrira Home Assistant depuis l'extérieur "
                             "a besoin de son certificat.\n\nCréer un certificat pour un appareil ?",
-                            default=made == 0):
+                            default=made == 0 and not self.ui.scripted):
             name = self.ui.ask("cert.name", "Certificat", "Nom de l'appareil (ex. telephone-paul) :",
                                validate=lambda v: None if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,40}$", v)
                                else "Lettres, chiffres, point, tiret ; sans espace.")
@@ -3395,7 +3569,7 @@ class Bootstrap:
             self.secrets_out.append(item)
             self.reveal([item], "secret")
         if made:
-            self.next_steps.append(
+            self.todo(
                 f"Certificats : fichiers .p12 dans {d}. Copie chacun sur son appareil (câble, WinSCP…), puis :\n"
                 "   Android : Paramètres → Sécurité → Chiffrement → Installer un certificat → « Certificat utilisateur » ;\n"
                 "   PC : double-clic sur le .p12. Le mot de passe est affiché à l'écran suivant. Efface ensuite le fichier.")
@@ -3411,35 +3585,37 @@ class Bootstrap:
                 continue
             if s == 403:
                 if self.cf_mode == "login":
-                    self.next_steps.append(f"{host} refuse l'accès : une autre règle Cloudflare bloque (pays ?).")
+                    self.todo(f"{host} refuse l'accès : une autre règle Cloudflare bloque (pays ?).")
                     return "⚠ accès refusé par Cloudflare"
                 return "vérifié : refusé sans certificat ✔"
             if s in (200, 401):
                 if self.cf_mode == "mtls":
-                    self.next_steps.append(f"ATTENTION : {host} répond SANS certificat. Vérifie la règle WAF.")
+                    self.todo(f"ATTENTION : {host} répond SANS certificat. Vérifie la règle WAF.")
                     return "⚠ accessible sans certificat"
                 return "vérifié : joignable (mot de passe Home Assistant)"
             time.sleep(10)
-        self.next_steps.append(f"Vérifie depuis ton téléphone (4G, avec certificat) que https://{host} s'ouvre.")
+        self.todo(f"Vérifie depuis ton téléphone (4G, avec certificat) que https://{host} s'ouvre.")
         return "contrôle public impossible d'ici (DNS pas encore propagé)"
 
     # ═════════════ fin ═════════════
     def finish(self):
+        self.cur_step = "bilan"
         self.ui.section("Bilan")
         lines = []
-        for title, state, detail in self.report:
+        for _sid, title, state, detail in self.report:
             mark = {"ok": "✔", "passé": "–", "erreur": "✖"}.get(state, "?")
             lines.append(f"{mark} {title} : {detail}")
         if self.public_host and self.webhook_path:
-            self.next_steps.insert(0, "Ajouter Claude : claude.ai → Paramètres → Connecteurs → Ajouter un connecteur "
-                                   f"personnalisé\n   Nom : HA {self.instance_name}\n"
-                                   f"   URL : https://{self.public_host}{self.webhook_path}\n"
-                                   f"   Connexion avec le compte « {self.conf.get('claude_username', 'claude')} »"
-                                   + (" (depuis un appareil qui a son certificat)." if getattr(self, "cf_mode", "") == "mtls" else "."))
-        self.next_steps.append("Active la double authentification sur ton compte (Profil → Sécurité).")
-        if "ha_mcp" in self.steps:
-            self.next_steps.append("Dis à Claude « c'est branché » : il peut alors lire et régler cette instance.")
-        text = "\n".join(lines) + "\n\nÀ faire maintenant :\n" + "\n".join(f"• {s}" for s in self.next_steps)
+            self.todo("Ajouter Claude : claude.ai → Paramètres → Connecteurs → Ajouter un connecteur "
+                      f"personnalisé\n   Nom : HA {self.instance_name}\n"
+                      f"   URL : https://{self.public_host}{self.webhook_path}\n"
+                      f"   Connexion avec le compte « {self.conf.get('claude_username', 'claude')} »"
+                      + (" (depuis un appareil qui a son certificat)." if getattr(self, "cf_mode", "") == "mtls" else "."),
+                      "ha_mcp", first=True)
+        self.todo("Active la double authentification sur ton compte (Profil → Sécurité).")
+        if any(sid == "ha_mcp" and st == "ok" for sid, _, st, _ in self.report):
+            self.todo("Dis à Claude « c'est branché » : il peut alors lire et régler cette instance.", "ha_mcp")
+        text = "\n".join(lines) + "\n\nÀ faire maintenant :\n" + "\n".join(f"• {t}" for _, t in self.next_steps)
         for line in text.split("\n"):
             print("  " + line)
         rep_dir = os.path.join(CONF_DIR, "rapports")
@@ -3449,12 +3625,46 @@ class Bootstrap:
             f.write(LOG.clean(text) + "\n")
         os.chmod(rpath, 0o600)
         self.ui.info("summary", f"Terminé — {self.instance_name}", text + f"\n\nRapport : {rpath}")
-        if self.secrets_out:
+        if self.secrets_out and not self.ui.scripted:
             sec = "\n".join(f"{who} :\n   {pwd}" for who, pwd in self.secrets_out)
             self.ui.info("secrets", "Rappel des mots de passe créés",
                          sec + "\n\nDernier affichage : ils ne sont enregistrés nulle part.")
         self.snapshot("socle", "socle prêt", "snapshot_after", default=True)
+        self.recap()
         self.close_session()
+
+    # -- récapitulatif pour Vigie --
+    def recap_items(self, arret: str | None = None) -> list[dict]:
+        """Lignes du récapitulatif, schéma fermé : {"type": "recap", "statut": "fait"|"echoue"|"a_faire",
+        "etape": <RECAP_ETAPES>, "detail": texte ≤ 300 caractères sans secret}."""
+        items = []
+        conv = {"ok": "fait", "erreur": "echoue", "passé": "a_faire"}
+        for sid, title, state, detail in self.report:
+            items.append(("fait" if state not in conv else conv[state], sid, f"{title} : {detail}"))
+        for sid, text in self.next_steps:
+            items.append(("a_faire", sid, text))
+        if arret:
+            items.append(("echoue", self.cur_step, f"arrêt : {arret}"))
+        return [{"type": "recap", "statut": st, "etape": sid if sid in RECAP_ETAPES else "bilan",
+                 "detail": self.sans_secret(d)} for st, sid, d in items]
+
+    def sans_secret(self, text: str) -> str:
+        """Texte sans aucun secret : valeurs masquées du journal (mots de passe, jetons, adresse de Vigie)."""
+        text = LOG.clean(str(text))
+        for who, pwd in self.secrets_out:
+            text = text.replace(pwd, "•••")
+        text = re.sub(r"vgha_[A-Za-z0-9_\-]+", "•••", text)
+        return " ".join(text.split())[:300] or "-"
+
+    def recap(self, arret: str | None = None):
+        """Lignes JSON (une par élément, puis une ligne de fin), sur la sortie standard. Lues par Vigie."""
+        items = self.recap_items(arret)
+        for it in items:
+            print(json.dumps(it, ensure_ascii=True, separators=(",", ":")), flush=True)
+        n = {k: sum(1 for i in items if i["statut"] == k) for k in RECAP_STATUTS}
+        profil = "reprise" if tuple(self.steps) in PARTIAL_MODES.values() else self.profile
+        print(json.dumps({"type": "fin", "version": VERSION, "profil": profil if profil in RECAP_PROFILS else "perso",
+                          "termine": arret is None, **n}, ensure_ascii=True, separators=(",", ":")), flush=True)
 
     def close_session(self):
         self._closed = True
@@ -3484,10 +3694,13 @@ class Bootstrap:
             self.run_step("updates", "Mises à jour", self.step_updates)
         if "users" in s:
             self.run_step("users", "Comptes", self.step_users)
+        if "liaison_central" in s:
+            self.run_step("liaison_central", "Compte liaison-central", self.step_liaison_central)
         if "hacs" in s:
-            self.run_step("hacs", "Boutique (Marketplace / HACS)", self.step_store)
+            self.run_step("hacs", "Boutique (Marketplace / HACS)", self.step_store, optional=True)
         if {"ha_mcp", "remote_ha", "acces_distant"} & set(s):
-            self.run_step("downloads", "Téléchargement des intégrations", self.step_downloads)
+            self.run_step("downloads", "Téléchargement des intégrations", self.step_downloads,
+                          optional="acces_distant" not in s)
         self.run_step("restart", "Prise en compte (redémarrage)", self.restart_point)
         if "ha_mcp" in s:
             self.run_step("ha_mcp", "HA-MCP (accès de Claude)", self.step_ha_mcp)
@@ -3508,7 +3721,17 @@ def main():
         boot = Bootstrap()
         boot.run()
     except Abort as e:
-        if boot and boot.secrets_out:
+        try:
+            if boot:
+                boot.recap(arret=str(e))
+            else:  # arrêt avant tout travail (réponses illisibles…) : récapitulatif minimal, même schéma
+                print(json.dumps({"type": "recap", "statut": "echoue", "etape": "cible",
+                                  "detail": LOG.clean(f"arrêt : {e}")[:300]}, ensure_ascii=True, separators=(",", ":")))
+                print(json.dumps({"type": "fin", "version": VERSION, "profil": "perso", "termine": False, "fait": 0,
+                                  "echoue": 1, "a_faire": 0}, ensure_ascii=True, separators=(",", ":")), flush=True)
+        except Exception:  # noqa: BLE001 — le récapitulatif ne doit pas masquer l'arrêt
+            pass
+        if boot and boot.secrets_out and not boot.ui.scripted:
             pend = [i for i in boot.secrets_out if i not in boot.revealed]
             if pend:
                 print("\n  MOTS DE PASSE CRÉÉS AVANT L'ARRÊT (à noter) :\n" + "\n".join(f"  {w} ➜ {p}" for w, p in pend))

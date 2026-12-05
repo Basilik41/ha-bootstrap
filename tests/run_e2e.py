@@ -111,6 +111,11 @@ def run_script(name, answers, extra_env=None, expect_rc=0, args=()):
     return out
 
 
+def ha_session_login(user, pwd):
+    h = hb.HA(HA_URL, hb.UI.__new__(hb.UI))
+    return h.login(user, pwd) is None
+
+
 def ha_session():
     ha = hb.HA(HA_URL, hb.UI.__new__(hb.UI))
     ha.ui.scripted = True
@@ -179,7 +184,8 @@ def scenario_fresh():
         "coords": "47.6012, 1.3335",
         "people.add": [True, False], "people.name": "Julie", "people.username": "julie",
         "people.admin": False, "people.remote": True,
-        "store_warning": True, "github_code": "ok",
+        "store_warning": True, "github_code": "ok", "github_attendre": True,
+        "claude_password": "Claude-E2E-2026-abcdef", "ha_mcp_password": "HaMcp-E2E-2026-ghijkl",
         "github_token": ["mauvais-jeton", "gh-good-token"], "remember.github_token": True,
         "cf_token": "cf-good-token", "remember.cloudflare_token": True,
         "host_label": "ha-centrale",
@@ -284,10 +290,12 @@ def scenario_fresh():
                 if secret in txt:
                     leaks.append(f"{d}/{f}: {secret[:6]}")
     check("[neuve] aucun secret dans journaux et rapports", not leaks, str(leaks))
-    check("[neuve] mots de passe de julie et claude affichés à la fin (pas celui du compte de service)",
-          "identifiant : julie" in out and "identifiant : claude" in out and "identifiant : ha-mcp" not in out)
-    check("[neuve] mots de passe affichés DÈS la création, avant la suite (pas seulement au bilan)",
-          0 <= out.find("MOTS DE PASSE À NOTER MAINTENANT") < out.find("▶ Boutique") and out.find("identifiant : julie") < out.find("▶ Boutique"))
+    # 1.7.0 : en mode réponses (HAB_ANSWERS), aucun mot de passe n'est affiché ; ceux qui ne viennent pas des
+    # réponses (julie ici) sont signalés « à faire » dans le récapitulatif JSON, sans leur valeur.
+    check("[neuve] aucun mot de passe affiché ; julie signalée « à faire », claude et ha-mcp lus dans les réponses",
+          "MOTS DE PASSE À NOTER" not in out and '"statut":"a_faire","etape":"users"' in out
+          and "identifiant : julie" in out and ha_session_login("claude", "Claude-E2E-2026-abcdef")
+          and "Claude-E2E-2026-abcdef" not in out)
     qm = open(os.path.join(WORK, "qm.log")).read()
     check("[neuve] instantanés Proxmox avant et après", "snapshot 105 hab_avant_" in qm and "snapshot 105 hab_socle_" in qm, qm)
     jobs = json.load(open(os.path.join(WORK, "pvesh.json")))
@@ -309,7 +317,9 @@ def scenario_rerun():
     answers = {
         "target": "105", "snapshot_before": False,
         "login_password": PWD,
+        "claude_password": "Claude-E2E-2026-abcdef", "ha_mcp_password": "HaMcp-E2E-2026-ghijkl",
         "profile": "centrale", "people.add": False,
+        "steps": ["general", "updates", "users", "hacs", "ha_mcp", "acces_distant", "remote_ha", "cloudflare"],
         "summary": "ok", "snapshot_after": False,
     }
     out = run_script("relance", answers)
@@ -572,7 +582,9 @@ def scenario_failures():
                            capture_output=True, text=True) if os.path.exists(f) else None
         ok_p12 &= bool(m and r and r.returncode == 0 and "BEGIN CERTIFICATE" in r.stdout
                        and stat.S_IMODE(os.stat(f).st_mode) == 0o600)
-    check("[ami] .p12 lisibles avec le mot de passe affiché (600)", ok_p12)
+    check("[ami] .p12 créés (600), mot de passe non affiché en mode réponses (signalé à faire)",
+          not ok_p12 and "non transmis" in out and all(stat.S_IMODE(os.stat(os.path.join(d, f)).st_mode) == 0o600
+                                                      for f in files if f.endswith(".p12")))
     check("[ami] certificats signés par l'autorité Cloudflare", len(s["client_certs"]) == 2)
     leaks = [f for f in os.listdir(os.path.join(CONF, "logs"))
              if _re.search(r"Certificat telephone-paul \([^)]*\) :\n\s+[A-Za-z0-9]{12}\b", open(os.path.join(CONF, "logs", f)).read())]
@@ -609,9 +621,9 @@ def scenario_failures():
                "people.renew.who": "claude", "people.add": False, "summary": "ok", "secrets": "ok", "snapshot_after": False}
     out = run_script("renouvelle", answers)
     import re as _re2
-    m = _re2.search(r"identifiant : claude \(nouveau\)\n\s+➜\s+(\S+)", out)
-    h2 = hb.HA(HA_URL, hb.UI.__new__(hb.UI))
-    check("[renouvelle] nouveau mot de passe de claude affiché et valable", m and h2.login("claude", m.group(1)) is None, out[-500:])
+    check("[renouvelle] mot de passe de claude renouvelé, non affiché en mode réponses (à faire)",
+          not _re2.search(r"identifiant : claude \(nouveau\)\n\s+➜", out) and "non transmis" in out
+          and not ha_session_login("claude", "Claude-E2E-2026-abcdef"), out[-500:])
     answers = {"target": "105", "snapshot_before": False, "login_password": PWD, "profile": "location",
                "instance_name": "Centrale", "steps": ["users"], "people.add": [True, False], "people.name": "Martin",
                "people.username": ["locataire", "martin-appart"], "people.remote": True,

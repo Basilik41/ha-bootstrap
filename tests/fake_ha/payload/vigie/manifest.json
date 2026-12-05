@@ -1,0 +1,6 @@
+{
+  "domain": "vigie",
+  "name": "Vigie (banc)",
+  "version": "1.7.0",
+  "config_flow": true
+}
