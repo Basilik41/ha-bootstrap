@@ -1,4 +1,4 @@
-# ha-bootstrap 1.7.0 — clés de réponse (lancement sans saisie)
+# ha-bootstrap 1.8.0 — clés de réponse (lancement sans saisie)
 
 Vigie lance `ha_bootstrap.py` avec `HAB_ANSWERS` = chemin d'un **tube** (ex. `/dev/fd/3` hérité, ou un FIFO) qui
 contient **un objet JSON** `{clé: réponse}`. Le script le lit une seule fois au démarrage ; rien n'est écrit sur
@@ -190,7 +190,7 @@ clé, aucune autre valeur) :
 ```json
 {"type":"recap","statut":"fait","etape":"users","detail":"Comptes : créés : julie ; déjà là : aucun"}
 {"type":"recap","statut":"a_faire","etape":"ha_mcp","detail":"homeassistant-ai/ha-mcp non installé : Relier la Marketplace à GitHub : …"}
-{"type":"fin","version":"1.7.0","profil":"principal","termine":true,"fait":9,"echoue":0,"a_faire":4}
+{"type":"fin","version":"1.8.0","profil":"principal","termine":true,"fait":9,"echoue":0,"a_faire":4}
 ```
 
 - `statut` : `fait`, `echoue`, `a_faire`.
@@ -205,4 +205,4 @@ clé, aucune autre valeur) :
 - `target` = `new` (création de VM) est refusé en mode réponses : donner le vmid ou `HAB_URL`.
 
 L'étape vigie écrit en plus sa propre ligne, inchangée depuis 1.6.0 :
-`{"etape":"vigie","ok":true,"version":"1.7.0","deja":false}`.
+`{"etape":"vigie","ok":true,"version":"1.8.0","deja":false}`.

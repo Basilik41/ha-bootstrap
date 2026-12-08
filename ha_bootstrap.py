@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 CONF_DIR = os.environ.get("HAB_CONF_DIR") or os.path.join(os.path.expanduser("~"), ".config", "ha-bootstrap")
 CF_API = os.environ.get("HAB_CF_API", "https://api.cloudflare.com/client/v4")
@@ -38,6 +38,25 @@ GITHUB_API = os.environ.get("HAB_GITHUB_API", "https://api.github.com")
 PUBLIC_CHECK = os.environ.get("HAB_PUBLIC_CHECK_URL", "https://{host}/manifest.json")
 
 ANTHROPIC_RANGE = "160.79.104.0/21"
+# 1.8.0 : l'exception « Claude » n'ouvre que les chemins de HA-MCP (webhook, découverte et jeton OAuth, /auth/token),
+# jamais tout l'hôte. Même forme que Vigie (``vigie/actions/waf_formes.CHEMINS_CLAUDE``), qui la reconnaît « limitée ».
+CLAUDE_CHEMINS = ('(starts_with(http.request.uri.path, "/api/webhook/")'
+                  ' or starts_with(http.request.uri.path, "/.well-known/")'
+                  ' or starts_with(http.request.uri.path, "/api/ha_mcp_tools/oauth/")'
+                  ' or http.request.uri.path eq "/auth/token")')
+_HOTE_COND = r'http\.host\s+(?:eq\s+"[^"\\]+"|in\s+\{[^{}"\\]*(?:"[^"\\]+"[^{}"\\]*)*\})'
+_IP_ANTHROPIC = r'ip\.src\s+in\s+\{\s*160\.79\.104\.0/21\s*\}'
+_SKIP_LARGE = re.compile(r'\s*\(\s*(' + _HOTE_COND + r')\s+and\s+' + _IP_ANTHROPIC + r'\s*\)\s*|\s*('
+                         + _HOTE_COND + r')\s+and\s+' + _IP_ANTHROPIC + r'\s*')
+
+
+def claude_limitee(expr: str) -> str:
+    """Exception « Claude » (règle skip) ramenée aux seuls chemins de HA-MCP. Une forme large reconnue
+    (« hôte(s) et plage d'Anthropic ») est limitée ; toute autre forme est rendue telle quelle (jamais devinée)."""
+    m = _SKIP_LARGE.fullmatch(expr or "")
+    if not m:
+        return expr
+    return f"({m.group(1) or m.group(2)} and ip.src in {{{ANTHROPIC_RANGE}}} and {CLAUDE_CHEMINS})"
 ACCES_DISTANT_REPO = "Basilik41/hass-acces-distant"
 HA_MCP_REPOS = ["homeassistant-ai/ha-mcp", "homeassistant-ai/ha-mcp-integration"]
 REMOTE_HA_REPO = "custom-components/remote_homeassistant"
@@ -3383,13 +3402,14 @@ class Bootstrap:
             plan.append(("block", tblock, {"action": "block", "expression": expr, "description": desc, "enabled": True}))
         if "ha_mcp" in self.steps:
             if tskip:
-                nskip = {"action": "skip", "expression": self._clone_expr(tskip["expression"], host),
+                nskip = {"action": "skip", "expression": claude_limitee(self._clone_expr(tskip["expression"], host)),
                          "description": f"{(tskip.get('description') or 'Claude')} {host} — ha-bootstrap",
                          "enabled": True, "action_parameters": tskip.get("action_parameters") or skip_params}
                 if tskip.get("logging"):
                     nskip["logging"] = tskip["logging"]
             else:
-                nskip = {"action": "skip", "expression": f'(http.host eq "{host}" and ip.src in {{{ANTHROPIC_RANGE}}})',
+                nskip = {"action": "skip",
+                         "expression": f'(http.host eq "{host}" and ip.src in {{{ANTHROPIC_RANGE}}} and {CLAUDE_CHEMINS})',
                          "description": f"Claude {host} — ha-bootstrap", "enabled": True,
                          "action_parameters": skip_params, "logging": {"enabled": True}}
             plan.append(("skip", tskip, nskip))
@@ -3501,7 +3521,9 @@ class Bootstrap:
         if self.cf_mode == "mtls" and tblock:
             changes.append((tblock, self._merge_expr(tblock["expression"], host)))
         if "ha_mcp" in self.steps and tskip:
-            changes.append((tskip, self._merge_expr(tskip["expression"], host)))
+            # 1.8.0 : la règle existante ne s'élargit jamais à tout l'hôte ; une forme large reconnue est limitée aux
+            # chemins de HA-MCP pour tous ses hôtes (le résumé le montre avant de l'appliquer)
+            changes.append((tskip, claude_limitee(self._merge_expr(tskip["expression"], host))))
         changes = [(r, e) for r, e in changes if e != r["expression"]]
         if not changes and not partial:
             return f"{host} déjà présent dans tes règles"
