@@ -255,6 +255,10 @@ def principal(b: Bench):
           len(rules) == 4 and '"ha-maison.degest.test"' in r1["expression"], [r["description"] for r in rules])
     conf = json.load(open(os.path.join(CONF, "config.json")))
     check("[principal] choix « merge » retenu pour la zone", conf.get("waf_merge.zone0123456789abcdef") is True)
+    import ha_bootstrap as hb
+    r2 = next(r for r in rules if r["id"] == "r2")
+    check("[principal] règle Claude limitée aux chemins de HA-MCP, hôte ajouté (1.8.0)",
+          hb.CLAUDE_CHEMINS in r2["expression"] and '"ha-maison.degest.test"' in r2["expression"], r2["expression"])
     check("[principal] tunnel ouvert et protégé", "refusé sans certificat" in out)
     check("[principal] aucun certificat d'appareil créé sans réponse (cert.add non posé par défaut)",
           not os.path.isdir(os.path.join(CONF, "certificats")))

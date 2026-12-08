@@ -168,6 +168,18 @@ def run():
                                                               and i["etape"] in hb.RECAP_ETAPES for i in items))
     t("récapitulatif : étape inconnue → bilan", items[3]["etape"] == "bilan" and items[3]["detail"])
     t("récapitulatif : secrets masqués", "SECRET" not in str(items) and "MotDePasse" not in str(items))
+    # 1.8.0 : exception « Claude » limitée aux chemins de HA-MCP
+    large = '(http.host eq "ha.exemple.fr" and ip.src in {160.79.104.0/21})'
+    lim = hb.claude_limitee(large)
+    t("skip large limité aux chemins de HA-MCP", lim.startswith('(http.host eq "ha.exemple.fr" and ip.src in')
+      and hb.CLAUDE_CHEMINS in lim and '"/.well-known/"' in lim and '"/auth/token"' in lim)
+    t("skip large à plusieurs hôtes limité, hôtes gardés",
+      '"a.x" "b.x"' in hb.claude_limitee('(http.host in {"a.x" "b.x"} and ip.src in {160.79.104.0/21})'))
+    t("forme déjà limitée : inchangée", hb.claude_limitee(lim) == lim)
+    t("forme inconnue : jamais devinée", hb.claude_limitee('(ip.src.country ne "FR")') == '(ip.src.country ne "FR")')
+    b.webhook_path = None
+    t("modèle large cloné puis limité", hb.claude_limitee(b._clone_expr(large, "ha-c.exemple.fr"))
+      == f'(http.host eq "ha-c.exemple.fr" and ip.src in {{160.79.104.0/21}} and {hb.CLAUDE_CHEMINS})')
     print(f"\n{ok}/{ok + fail} OK")
     return fail == 0
 

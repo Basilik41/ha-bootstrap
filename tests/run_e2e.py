@@ -274,6 +274,7 @@ def scenario_fresh():
     check("[neuve] règle Claude : copie de l'action skip (Super Bot Fight) et du journal",
           ns["action"] == "skip" and ns["action_parameters"] == {"ruleset": "current", "phases": ["http_request_sbfm"]}
           and ns.get("logging") == {"enabled": True} and 'http.host eq "ha-centrale.degest.test"' in ns["expression"])
+    check("[neuve] règle Claude limitée aux chemins de HA-MCP (1.8.0)", hb.CLAUDE_CHEMINS in ns["expression"], ns["expression"])
     check("[neuve] contrôle public : refusé sans certificat", "refusé sans certificat" in out)
     backups = os.listdir(os.path.join(CONF, "backups"))
     check("[neuve] sauvegarde des règles WAF avant modification", len(backups) == 1 and
@@ -531,6 +532,8 @@ def scenario_failures():
           and "grangeWEBHOOK" in tb["expression"] and wp and wp in tb["expression"], tb["expression"])
     check("[limite] hôte ajouté dans « HA-MCP - Claude », action inchangée",
           '"ha-troisieme.degest.test"' in tk["expression"] and tk["action_parameters"] == {"ruleset": "current", "phases": ["http_request_sbfm"]})
+    check("[limite] règle Claude limitée aux chemins de HA-MCP pour tous ses hôtes (1.8.0)",
+          hb.CLAUDE_CHEMINS in tk["expression"] and '"ha.degest.test"' in tk["expression"], tk["expression"])
     check("[limite] tunnel ouvert et protégé", "refusé sans certificat" in out and any(
         t["public"]["name"] == "ha-troisieme.degest.test" for t in s["tunnels"].values()), out[-800:])
     check("[limite] avertissement : relancer si la règle est remplacée à la main", "relance ha-bootstrap" in out)

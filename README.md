@@ -95,7 +95,7 @@ serveur, jamais en argument ni au journal) et « vérifier le certificat » (oui
 2. Home Assistant redémarre s'il le faut.
 3. L'intégration est ajoutée par son flux de configuration. Une entrée Vigie déjà présente n'est pas touchée.
 
-Une ligne JSON fermée termine l'étape, sans jeton ni adresse : `{"etape":"vigie","ok":true,"version":"1.7.0","deja":false}`,
+Une ligne JSON fermée termine l'étape, sans jeton ni adresse : `{"etape":"vigie","ok":true,"version":"1.8.0","deja":false}`,
 ou `{"etape":"vigie","ok":false,"erreur":"…"}`.
 
 Seulement cette partie, sur une instance existante : « Seulement poser et relier l'intégration Vigie » au démarrage, ou
@@ -113,13 +113,15 @@ Seulement cette partie, sur une instance existante : « Seulement poser et relie
 Le script **ne modifie jamais les règles existantes**. Les règles qu'il ajoute se terminent par `— ha-bootstrap`.
 
 - **Zone qui a déjà une règle « certificat obligatoire »**, par exemple créée par Accès distant : il la recopie pour le nouvel hôte, ainsi que la règle Claude. Seuls l'hôte et le chemin du webhook changent. Les copies sont placées juste après la règle d'origine.
+- **Règle Claude (1.8.0)** : elle ne laisse passer la plage d'Anthropic que sur les chemins de HA-MCP (webhook, découverte et jeton OAuth, `/auth/token`), jamais sur tout l'hôte. Une règle Claude d'origine qui ouvrait tout l'hôte est recopiée sous cette forme limitée (l'originale ne change pas).
 - **Zone sans règle** : il crée la règle complète (certificat vérifié et non révoqué) en tête de liste.
 - **Offre sans Super Bot Fight Mode** : la règle Claude saute seulement les règles personnalisées.
 
 Une sauvegarde complète des règles est écrite avant toute modification dans `~/.config/ha-bootstrap/backups/`.
 Si l'offre Cloudflare refuse une règle de plus (5 règles personnalisées en offre gratuite), le script propose
 d'**ajouter le nouvel hôte dans les règles existantes** (`http.host in {…}`), sans règle de plus, et retire
-ce qu'il aurait ajouté en trop. Il s'en souvient ensuite pour cette zone. S'il ne peut pas protéger l'hôte, il **n'ouvre pas le tunnel**.
+ce qu'il aurait ajouté en trop. Il s'en souvient ensuite pour cette zone. Dans ce cas, une règle Claude existante qui ouvrait
+tout l'hôte est limitée aux chemins de HA-MCP pour tous ses hôtes (montré avant d'appliquer). S'il ne peut pas protéger l'hôte, il **n'ouvre pas le tunnel**.
 Le tunnel n'est jamais ouvert avant que la protection soit en place.
 
 ## Ce qui reste manuel (guidé à l'écran)
